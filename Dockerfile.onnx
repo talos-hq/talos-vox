@@ -92,7 +92,6 @@ ENV ORT_STRATEGY=download
 # Build with all ONNX engines
 RUN cargo build --release --features parakeet,moonshine,sensevoice,paraformer,dolphin,omnilingual,cohere,openvino-whisper,ml-diarization \
     --config 'profile.release.lto=false' \
-    --config 'profile.release.codegen-units=8' \
     && cp target/release/voxtype /tmp/voxtype-onnx-avx2
 
 # Build the OSD launcher + frontends + audio bridge in a separate cargo
@@ -112,7 +111,6 @@ RUN RUSTFLAGS="-C target-cpu=x86-64-v2 -C target-feature=-avx2,-fma,-bmi2,-avx51
     --bin voxtype-osd --bin voxtype-osd-gtk4 \
     --bin voxtype-osd-quickshell --bin voxtype-audio-bridge \
     --config 'profile.release.lto=false' \
-    --config 'profile.release.codegen-units=8' \
     && cp target/release/voxtype-osd /tmp/voxtype-osd \
     && cp target/release/voxtype-osd-gtk4 /tmp/voxtype-osd-gtk4 \
     && cp target/release/voxtype-osd-quickshell /tmp/voxtype-osd-quickshell \

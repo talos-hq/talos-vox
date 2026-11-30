@@ -88,7 +88,6 @@ ENV ORT_STRATEGY=download
 # Build with all ONNX engines. CPU-only on aarch64 — no GPU EPs.
 RUN cargo build --release --features parakeet,moonshine,sensevoice,paraformer,dolphin,omnilingual,cohere,ml-diarization \
     --config 'profile.release.lto=false' \
-    --config 'profile.release.codegen-units=8' \
     && cp target/release/voxtype /tmp/voxtype-aarch64-onnx
 
 # Build the OSD launcher and frontends in a separate cargo invocation so the
@@ -100,7 +99,6 @@ RUN cargo build --release --features osd-gtk4 \
     --bin voxtype-osd --bin voxtype-osd-gtk4 \
     --bin voxtype-osd-quickshell --bin voxtype-audio-bridge \
     --config 'profile.release.lto=false' \
-    --config 'profile.release.codegen-units=8' \
     && cp target/release/voxtype-osd /tmp/voxtype-osd \
     && cp target/release/voxtype-osd-gtk4 /tmp/voxtype-osd-gtk4 \
     && cp target/release/voxtype-osd-quickshell /tmp/voxtype-osd-quickshell \

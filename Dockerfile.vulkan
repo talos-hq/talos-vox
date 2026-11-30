@@ -61,7 +61,7 @@ ENV MAKEFLAGS="-j1"
 # Actions ubuntu-24.04 runner is Zen 3 with SHA Extensions / VAES / AES-NI,
 # and those instructions SIGILL on Kaby Lake — see issue #393.
 # Disable LTO to prevent linking hangs.
-ENV RUSTFLAGS="-C target-cpu=haswell -C target-feature=-avx512f,-avx512bw,-avx512cd,-avx512dq,-avx512vl,-gfni,-sse4a,-avxvnni -C lto=off -C codegen-units=8"
+ENV RUSTFLAGS="-C target-cpu=haswell -C target-feature=-avx512f,-avx512bw,-avx512cd,-avx512dq,-avx512vl,-gfni,-sse4a,-avxvnni -C lto=off"
 # whisper.cpp/ggml flags: match Dockerfile.build's Haswell bound. NATIVE=ON
 # inherits -march=native from CMake's host detection, which on a Zen 3 runner
 # emits the same forbidden instructions the SIGILL handler ends up catching.
@@ -76,7 +76,6 @@ ENV CMAKE_CXX_FLAGS="-mno-avx512f -mno-avx512vl -mno-avx512bw -mno-avx512dq -mno
 # Override Cargo.toml's LTO settings to prevent linking hangs
 RUN cargo build --release --features gpu-vulkan \
     --config 'profile.release.lto=false' \
-    --config 'profile.release.codegen-units=8' \
     -vv 2>&1 | tee /tmp/build.log \
     && cp target/release/voxtype /tmp/voxtype-vulkan
 
