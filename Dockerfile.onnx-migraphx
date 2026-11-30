@@ -108,7 +108,6 @@ WORKDIR /build/voxtype
 RUN cargo build --release \
         --features parakeet-migraphx,moonshine,sensevoice,paraformer,dolphin,omnilingual,cohere,openvino-whisper,ml-diarization \
         --config 'profile.release.lto=false' \
-        --config 'profile.release.codegen-units=8' \
     && cp target/release/voxtype /tmp/voxtype-onnx-migraphx
 
 # Copy companion provider .so files. ORT computes the .so search path from
