@@ -332,6 +332,14 @@ pub(crate) fn apply_cli_overrides(config: &mut config::Config, cli: &Cli) -> Opt
     if let Some(ms) = cli.modifier_release_timeout_ms {
         config.output.modifier_release_timeout_ms = ms;
     }
+    apply_bool_override(
+        &mut config.output.click_to_focus,
+        cli.click_to_focus,
+        cli.no_click_to_focus,
+    );
+    if let Some(ms) = cli.click_to_focus_delay_ms {
+        config.output.click_to_focus_delay_ms = ms;
+    }
 
     // VAD overrides
     if cli.vad {
