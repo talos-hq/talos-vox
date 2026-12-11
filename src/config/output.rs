@@ -185,6 +185,18 @@ pub struct OutputConfig {
     /// indefinitely blocking transcription delivery.
     #[serde(default = "default_modifier_release_timeout_ms")]
     pub modifier_release_timeout_ms: u64,
+
+    /// Synthesize a left click at the current pointer position before sending
+    /// keystroke or paste output, focusing whatever window and UI element the
+    /// mouse is hovering over. Prevents dictations from landing in a previously
+    /// focused element on another app or virtual desktop.
+    #[serde(default)]
+    pub click_to_focus: bool,
+
+    /// Milliseconds to wait after the focus click before sending output hooks
+    /// and keystrokes, giving the compositor and target app time to settle focus.
+    #[serde(default = "default_click_to_focus_delay_ms")]
+    pub click_to_focus_delay_ms: u32,
 }
 
 impl Default for OutputConfig {
@@ -218,12 +230,18 @@ impl Default for OutputConfig {
             restore_clipboard_delay_ms: default_restore_clipboard_delay(),
             wait_for_modifier_release: true,
             modifier_release_timeout_ms: default_modifier_release_timeout_ms(),
+            click_to_focus: false,
+            click_to_focus_delay_ms: default_click_to_focus_delay_ms(),
         }
     }
 }
 
 fn default_modifier_release_timeout_ms() -> u64 {
     750
+}
+
+fn default_click_to_focus_delay_ms() -> u32 {
+    50
 }
 
 /// Result of applying a per-language XKB layout/variant hint to output config.

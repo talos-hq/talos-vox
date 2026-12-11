@@ -2059,6 +2059,38 @@ restore_clipboard = true
 restore_clipboard_delay_ms = 300  # Longer delay for slower systems
 ```
 
+### click_to_focus
+
+**Type:** Boolean
+**Default:** `false`
+**Required:** No
+**Environment variable:** `VOXTYPE_CLICK_TO_FOCUS`
+**CLI flags:** `--click-to-focus` / `--no-click-to-focus`
+
+When `true`, synthesizes a left mouse click at the current pointer position before typing or pasting transcribed text so that the window and specific input element under the mouse cursor receive focus. Prevents dictations from being sent into a previously focused element on another app or virtual desktop.
+
+On Linux, uses `ydotool` (preferred by default, or `dotool` if listed before `ydotool` in `driver_order`), with `xdotool` as an X11-only fallback. On macOS, uses `CGEvent` (requires Accessibility permission); on Windows, uses `SendInput`. Skipped for clipboard-only and file output modes, and runs at most once at the start of a streaming session.
+
+If the click fails, keystroke output is aborted rather than sent to an unverified window, and the transcription is copied to the clipboard when `fallback_to_clipboard = true`.
+
+**Example:**
+```toml
+[output]
+mode = "paste"
+click_to_focus = true
+click_to_focus_delay_ms = 50
+```
+
+### click_to_focus_delay_ms
+
+**Type:** Integer
+**Default:** `50`
+**Required:** No
+**Environment variable:** `VOXTYPE_CLICK_TO_FOCUS_DELAY_MS`
+**CLI flag:** `--click-to-focus-delay-ms <MS>`
+
+Milliseconds to wait after the focus click before running `pre_output_command` and sending keystrokes, giving the compositor and target application time to complete focus transfer.
+
 ### fallback_to_clipboard
 
 **Type:** Boolean

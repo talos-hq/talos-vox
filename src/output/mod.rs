@@ -21,6 +21,7 @@
 
 #[cfg(target_os = "macos")]
 pub mod cgevent;
+pub mod click;
 pub mod clipboard;
 #[cfg(all(feature = "kernal-api", not(target_os = "linux")))]
 pub mod desktop_input;
@@ -494,13 +495,31 @@ pub struct OutputOptions<'a> {
     /// Maximum time to wait for modifier release before skipping keystroke
     /// methods and falling through to clipboard-only methods.
     pub modifier_release_timeout: std::time::Duration,
+    /// Synthesize a left click at the current pointer position before sending
+    /// keystroke or paste output so text lands in the hovered window/element.
+    pub click_to_focus: bool,
+    /// Delay after the focus click before running hooks and keystroke output.
+    pub click_to_focus_delay: std::time::Duration,
+    /// Whether to copy text to the clipboard if click-to-focus fails.
+    pub fallback_to_clipboard: bool,
+    /// Configured driver order (used to honor dotool vs ydotool click preference).
+    pub driver_order: Option<&'a [OutputDriver]>,
 }
 
 /// Output methods that synthesize keystrokes the compositor can interpret as
-/// keybindings when modifiers are held. Used to filter the chain when the
-/// modifier-release wait times out.
+/// keybindings when modifiers are held, or that depend on window/element focus.
 fn is_keystroke_method(name: &str) -> bool {
-    matches!(name, "wtype" | "eitype" | "dotool" | "ydotool") || name.starts_with("paste")
+    matches!(
+        name,
+        "wtype"
+            | "eitype"
+            | "dotool"
+            | "ydotool"
+            | "cgevent (macOS native)"
+            | "osascript (macOS)"
+            | "windows-paste"
+            | "desktop-input"
+    ) || name.starts_with("paste")
 }
 
 /// True when any method in the chain synthesizes keystrokes, so the
@@ -512,6 +531,42 @@ fn chain_synthesizes_keystrokes<'a>(names: impl IntoIterator<Item = &'a str>) ->
     names.into_iter().any(is_keystroke_method)
 }
 
+/// Rescue text into the clipboard after a click-to-focus failure. Tries an
+/// explicit override first (for tests), then any non-keystroke output already
+/// in `chain`, then a fresh platform clipboard chain.
+async fn rescue_to_clipboard(
+    chain: &[Box<dyn TextOutput>],
+    text: &str,
+    override_clipboard: Option<&dyn TextOutput>,
+) -> bool {
+    if let Some(clip) = override_clipboard {
+        if clip.is_available().await && clip.output(text).await.is_ok() {
+            return true;
+        }
+    }
+
+    for output in chain {
+        if is_keystroke_method(output.name()) {
+            continue;
+        }
+        if output.is_available().await && output.output(text).await.is_ok() {
+            return true;
+        }
+    }
+
+    let clip_cfg = OutputConfig {
+        mode: crate::config::OutputMode::Clipboard,
+        ..Default::default()
+    };
+    for output in create_output_chain(&clip_cfg) {
+        if output.is_available().await && output.output(text).await.is_ok() {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Try each output method in the chain until one succeeds
 /// Pre/post output commands are run before and after typing (for compositor integration).
 pub async fn output_with_fallback(
@@ -519,22 +574,39 @@ pub async fn output_with_fallback(
     text: &str,
     options: OutputOptions<'_>,
 ) -> Result<(), OutputError> {
+    output_with_fallback_with_clicker(chain, text, options, &click::SystemClickInvoker, None, true)
+        .await
+}
+
+/// Same as [`output_with_fallback`], with injectable click/clipboard hooks for testing.
+pub async fn output_with_fallback_with_clicker(
+    chain: &[Box<dyn TextOutput>],
+    text: &str,
+    options: OutputOptions<'_>,
+    clicker: &dyn click::ClickInvoker,
+    rescue_clipboard: Option<&dyn TextOutput>,
+    notify_on_click_failure: bool,
+) -> Result<(), OutputError> {
     // Normalize curly quotes to ASCII to prevent line break issues with keyboard tools
     let normalized_text = normalize_quotes(text);
+    if normalized_text.is_empty() {
+        return Ok(());
+    }
+
+    let has_keystroke_method = chain_synthesizes_keystrokes(chain.iter().map(|o| o.name()));
 
     // If the modifier guard is enabled, snapshot kernel-level key state and
     // wait for any held modifiers to be released. This prevents typed letters
-    // from combining with Super/Ctrl/Alt/Shift and firing compositor or
-    // application keybindings. Disabled and timed-out cases both leave the
-    // chain runnable; only the latter skips keystroke-synthesizing methods.
+    // (and click-to-focus clicks) from combining with Super/Ctrl/Alt/Shift and
+    // firing compositor or application keybindings. Disabled and timed-out
+    // cases both leave the chain runnable; only the latter skips keystroke-
+    // synthesizing methods.
     let mut skip_keystroke_methods = false;
     // The evdev-based modifier_guard is Linux-only. macOS uses its own
     // wait_for_modifiers_release in osascript.rs and gets called separately
     // from the osascript output path.
     #[cfg(target_os = "linux")]
-    if options.wait_for_modifier_release
-        && chain_synthesizes_keystrokes(chain.iter().map(|o| o.name()))
-    {
+    if options.wait_for_modifier_release && has_keystroke_method {
         let mut guard = modifier_guard::ModifierGuard::new();
         if guard
             .wait_for_release(options.modifier_release_timeout)
@@ -556,6 +628,37 @@ pub async fn output_with_fallback(
             )
             .await;
             skip_keystroke_methods = true;
+        }
+    }
+
+    // Focus whatever window and element the pointer is hovering over before
+    // running hooks or injecting keystrokes. Fail safe: if the click fails,
+    // never inject keystrokes into an unverified focus target.
+    if options.click_to_focus && !skip_keystroke_methods && has_keystroke_method {
+        match clicker.left_click(options.driver_order).await {
+            Ok(()) => {
+                if !options.click_to_focus_delay.is_zero() {
+                    tokio::time::sleep(options.click_to_focus_delay).await;
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    "Click-to-focus failed ({reason}); aborting keystroke output to avoid sending text to the wrong window"
+                );
+                let rescued = options.fallback_to_clipboard
+                    && rescue_to_clipboard(chain, &normalized_text, rescue_clipboard).await;
+                if notify_on_click_failure {
+                    let body = if rescued {
+                        format!(
+                            "Click-to-focus failed ({reason}); transcription copied to clipboard."
+                        )
+                    } else {
+                        format!("Click-to-focus failed ({reason}); output aborted.")
+                    };
+                    crate::notification::send("Voxtype", &body).await;
+                }
+                return Err(OutputError::ClickToFocusFailed(reason));
+            }
         }
     }
 
@@ -685,8 +788,14 @@ mod tests {
         assert!(is_keystroke_method("dotool"));
         assert!(is_keystroke_method("ydotool"));
         assert!(is_keystroke_method("paste (clipboard + keystroke)"));
+        assert!(is_keystroke_method("cgevent (macOS native)"));
+        assert!(is_keystroke_method("osascript (macOS)"));
+        assert!(is_keystroke_method("windows-paste"));
+        assert!(is_keystroke_method("desktop-input"));
         assert!(!is_keystroke_method("clipboard (wl-copy)"));
         assert!(!is_keystroke_method("clipboard (xclip/xsel)"));
+        assert!(!is_keystroke_method("windows-clipboard"));
+        assert!(!is_keystroke_method("pbcopy (macOS clipboard)"));
     }
 
     #[test]

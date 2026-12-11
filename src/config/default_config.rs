@@ -262,6 +262,18 @@ type_delay_ms = 0
 # transcription delivery. (default: 750)
 # modifier_release_timeout_ms = 750
 
+# Click at the current mouse cursor position before typing or pasting so
+# dictated text lands in whatever window and input field the mouse is hovering
+# over, instead of a previously focused element on another app or desktop.
+# Requires ydotool/dotool (Linux), Accessibility (macOS), or SendInput (Windows).
+# If the click fails, keystroke output is aborted and text is rescued to the
+# clipboard when fallback_to_clipboard = true. (default: false)
+# click_to_focus = false
+
+# Milliseconds to wait after the focus click before sending text so the
+# compositor and target application finish transferring focus. (default: 50)
+# click_to_focus_delay_ms = 50
+
 # Pre/post output hooks (optional)
 # Commands to run before and after typing output. Useful for compositor integration.
 # Example: Block modifier keys during typing with Hyprland submap:

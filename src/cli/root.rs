@@ -478,6 +478,35 @@ pub struct Cli {
     )]
     pub modifier_release_timeout_ms: Option<u64>,
 
+    /// Click at the current pointer position before typing or pasting to focus the hovered element
+    #[arg(
+        long,
+        help_heading = "Output",
+        hide_short_help = true,
+        long_help = "Synthesize a left click at the current pointer position before typing or pasting.\n\
+        Focuses whatever window and input element the mouse is hovering over instead of a\n\
+        previously focused element on another app or desktop."
+    )]
+    pub click_to_focus: bool,
+
+    /// Disable click-to-focus (overrides config)
+    #[arg(
+        long,
+        conflicts_with = "click_to_focus",
+        help_heading = "Output",
+        hide_short_help = true
+    )]
+    pub no_click_to_focus: bool,
+
+    /// Milliseconds to wait after the focus click before sending output
+    #[arg(
+        long,
+        value_name = "MS",
+        help_heading = "Output",
+        hide_short_help = true
+    )]
+    pub click_to_focus_delay_ms: Option<u32>,
+
     // -- Text Processing --
     /// Enable spoken punctuation conversion (e.g., say "period" to get ".")
     #[arg(long, help_heading = "Text Processing")]

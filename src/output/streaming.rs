@@ -44,10 +44,13 @@
 //! would silently break users who rely on it for spelling/punctuation
 //! cleanup.
 
+use crate::config::{OutputConfig, OutputDriver};
 use crate::error::OutputError;
-use crate::output::{output_with_fallback, OutputOptions, TextOutput};
+use crate::output::click::{ClickInvoker, SystemClickInvoker};
+use crate::output::{output_with_fallback_with_clicker, OutputOptions, TextOutput};
 use crate::text::TextProcessor;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 
 /// A streaming output session: types finalized segments incrementally,
@@ -67,6 +70,16 @@ pub struct StreamingSession {
     typed_chars: usize,
     /// Most recent partial text (for status only; never typed).
     partial: String,
+    /// Click at the cursor before the first chunk of this session.
+    click_to_focus: bool,
+    /// Settle delay after the one-time focus click.
+    click_to_focus_delay: Duration,
+    /// Whether to rescue text to clipboard if click-to-focus fails.
+    fallback_to_clipboard: bool,
+    /// Configured driver order for Linux click backend preference.
+    driver_order: Option<Vec<OutputDriver>>,
+    /// True once the one-time click-to-focus has succeeded in this session.
+    focused: bool,
 }
 
 impl StreamingSession {
@@ -76,6 +89,42 @@ impl StreamingSession {
             finalized_text: String::new(),
             typed_chars: 0,
             partial: String::new(),
+            click_to_focus: false,
+            click_to_focus_delay: Duration::ZERO,
+            fallback_to_clipboard: true,
+            driver_order: None,
+            focused: false,
+        }
+    }
+
+    /// Create a new streaming session honoring click-to-focus settings from `config`.
+    pub fn with_output_config(config: &OutputConfig) -> Self {
+        Self {
+            click_to_focus: config.click_to_focus,
+            click_to_focus_delay: Duration::from_millis(config.click_to_focus_delay_ms as u64),
+            fallback_to_clipboard: config.fallback_to_clipboard,
+            driver_order: config.driver_order.clone(),
+            ..Self::new()
+        }
+    }
+
+    fn output_options<'a>(
+        &'a self,
+        pre_output_command: Option<&'a str>,
+        post_output_command: Option<&'a str>,
+    ) -> OutputOptions<'a> {
+        OutputOptions {
+            pre_output_command,
+            post_output_command,
+            // Streaming output runs while the hotkey is held — modifiers
+            // will be down throughout. The modifier-release guard
+            // applies to one-shot (non-streaming) output only.
+            wait_for_modifier_release: false,
+            modifier_release_timeout: Duration::ZERO,
+            click_to_focus: self.click_to_focus && !self.focused,
+            click_to_focus_delay: self.click_to_focus_delay,
+            fallback_to_clipboard: self.fallback_to_clipboard,
+            driver_order: self.driver_order.as_deref(),
         }
     }
 
@@ -107,20 +156,64 @@ impl StreamingSession {
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
+        self.type_partial_delta_inner(
+            chain,
+            new_partial,
+            pre_output_command,
+            post_output_command,
+            &SystemClickInvoker,
+            true,
+        )
+        .await
+    }
+
+    /// Testable counterpart to [`Self::type_partial_delta`] with an injectable clicker.
+    pub async fn type_partial_delta_with_clicker(
+        &mut self,
+        chain: &[Box<dyn TextOutput>],
+        new_partial: String,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+        clicker: &dyn ClickInvoker,
+    ) -> Result<(), OutputError> {
+        self.type_partial_delta_inner(
+            chain,
+            new_partial,
+            pre_output_command,
+            post_output_command,
+            clicker,
+            false,
+        )
+        .await
+    }
+
+    async fn type_partial_delta_inner(
+        &mut self,
+        chain: &[Box<dyn TextOutput>],
+        new_partial: String,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+        clicker: &dyn ClickInvoker,
+        notify_on_click_failure: bool,
+    ) -> Result<(), OutputError> {
         if new_partial.is_empty() {
             return Ok(());
         }
 
-        let opts = OutputOptions {
-            pre_output_command,
-            post_output_command,
-            // Streaming output runs while the hotkey is held — modifiers
-            // will be down throughout. The modifier-release guard
-            // applies to one-shot (non-streaming) output only.
-            wait_for_modifier_release: false,
-            modifier_release_timeout: std::time::Duration::from_millis(0),
-        };
-        output_with_fallback(chain, &new_partial, opts).await?;
+        let opts = self.output_options(pre_output_command, post_output_command);
+        let did_click = opts.click_to_focus;
+        output_with_fallback_with_clicker(
+            chain,
+            &new_partial,
+            opts,
+            clicker,
+            None,
+            notify_on_click_failure,
+        )
+        .await?;
+        if did_click {
+            self.focused = true;
+        }
 
         self.typed_chars += new_partial.chars().count();
         self.partial.push_str(&new_partial);
@@ -183,6 +276,51 @@ impl StreamingSession {
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
+        self.commit_segment_inner(
+            chain,
+            text,
+            text_processor,
+            pre_output_command,
+            post_output_command,
+            &SystemClickInvoker,
+            true,
+        )
+        .await
+    }
+
+    /// Testable counterpart to [`Self::commit_segment`] with an injectable clicker.
+    pub async fn commit_segment_with_clicker(
+        &mut self,
+        chain: &[Box<dyn TextOutput>],
+        text: &str,
+        text_processor: Option<&TextProcessor>,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+        clicker: &dyn ClickInvoker,
+    ) -> Result<(), OutputError> {
+        self.commit_segment_inner(
+            chain,
+            text,
+            text_processor,
+            pre_output_command,
+            post_output_command,
+            clicker,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_segment_inner(
+        &mut self,
+        chain: &[Box<dyn TextOutput>],
+        text: &str,
+        text_processor: Option<&TextProcessor>,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+        clicker: &dyn ClickInvoker,
+        notify_on_click_failure: bool,
+    ) -> Result<(), OutputError> {
         let processed;
         let text = match text_processor {
             Some(tp) => {
@@ -207,13 +345,20 @@ impl StreamingSession {
         // transcript visible at the cursor) and produce inconsistent
         // output. Users who rely on post_process should disable
         // streaming for now.
-        let opts = OutputOptions {
-            pre_output_command,
-            post_output_command,
-            wait_for_modifier_release: false,
-            modifier_release_timeout: std::time::Duration::from_millis(0),
-        };
-        output_with_fallback(chain, text, opts).await?;
+        let opts = self.output_options(pre_output_command, post_output_command);
+        let did_click = opts.click_to_focus;
+        output_with_fallback_with_clicker(
+            chain,
+            text,
+            opts,
+            clicker,
+            None,
+            notify_on_click_failure,
+        )
+        .await?;
+        if did_click {
+            self.focused = true;
+        }
 
         self.typed_chars += text.chars().count();
         // Treat the partial-stream-so-far plus this final tail as the
@@ -310,13 +455,13 @@ impl StreamingSession {
             None => text,
         };
         if !text.is_empty() {
-            let opts = OutputOptions {
-                pre_output_command,
-                post_output_command,
-                wait_for_modifier_release: false,
-                modifier_release_timeout: std::time::Duration::from_millis(0),
-            };
-            output_with_fallback(chain, text, opts).await?;
+            let opts = self.output_options(pre_output_command, post_output_command);
+            let did_click = opts.click_to_focus;
+            output_with_fallback_with_clicker(chain, text, opts, &SystemClickInvoker, None, true)
+                .await?;
+            if did_click {
+                self.focused = true;
+            }
             self.typed_chars += text.chars().count();
             // Treat the (now-truncated) partial + new text as committed,
             // matching commit_segment's accounting.

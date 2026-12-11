@@ -195,6 +195,11 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
         "  modifier_release_timeout_ms = {}",
         config.output.modifier_release_timeout_ms
     );
+    println!("  click_to_focus = {}", config.output.click_to_focus);
+    println!(
+        "  click_to_focus_delay_ms = {}",
+        config.output.click_to_focus_delay_ms
+    );
 
     println!("\n[output.notification]");
     println!(

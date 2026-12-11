@@ -1130,6 +1130,10 @@ async fn deliver_to_file(
                         post_output_command: None,
                         wait_for_modifier_release: false,
                         modifier_release_timeout: Duration::ZERO,
+                        click_to_focus: false,
+                        click_to_focus_delay: Duration::ZERO,
+                        fallback_to_clipboard: false,
+                        driver_order: None,
                     },
                 )
                 .await
@@ -1778,7 +1782,7 @@ impl Daemon {
 
         *audio_capture = Some(capture);
         *streaming_handle = Some(handle);
-        *streaming_session = Some(StreamingSession::new());
+        *streaming_session = Some(StreamingSession::with_output_config(&self.config.output));
         *streaming_chain = Some(output::create_output_chain(&self.config.output));
         *state = State::Streaming {
             started_at: std::time::Instant::now(),
@@ -3842,6 +3846,12 @@ impl Daemon {
                         modifier_release_timeout: std::time::Duration::from_millis(
                             output_config.modifier_release_timeout_ms,
                         ),
+                        click_to_focus: output_config.click_to_focus,
+                        click_to_focus_delay: std::time::Duration::from_millis(
+                            output_config.click_to_focus_delay_ms as u64,
+                        ),
+                        fallback_to_clipboard: output_config.fallback_to_clipboard,
+                        driver_order: output_config.driver_order.as_deref(),
                     };
 
                     if let Err(e) =
