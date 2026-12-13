@@ -197,6 +197,13 @@ pub struct OutputConfig {
     /// and keystrokes, giving the compositor and target app time to settle focus.
     #[serde(default = "default_click_to_focus_delay_ms")]
     pub click_to_focus_delay_ms: u32,
+
+    /// How `click_to_focus` focuses the hovered window: `activate` raises and
+    /// focuses it like Alt-Tab, leaving the app's own text cursor where the
+    /// user left it; `click` sends a real left click, which also moves the
+    /// text cursor to the pointer.
+    #[serde(default)]
+    pub click_to_focus_method: FocusMethod,
 }
 
 impl Default for OutputConfig {
@@ -232,6 +239,7 @@ impl Default for OutputConfig {
             modifier_release_timeout_ms: default_modifier_release_timeout_ms(),
             click_to_focus: false,
             click_to_focus_delay_ms: default_click_to_focus_delay_ms(),
+            click_to_focus_method: FocusMethod::default(),
         }
     }
 }
@@ -426,6 +434,41 @@ impl std::str::FromStr for OutputDriver {
             _ => Err(format!(
                 "Unknown driver '{}'. Valid options: wtype, eitype, dotool, ydotool, clipboard, xclip",
                 s
+            )),
+        }
+    }
+}
+
+/// How click-to-focus brings the hovered window into focus.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FocusMethod {
+    /// Activate the window under the pointer without a pointer event, so the
+    /// app keeps its last caret position (default).
+    #[default]
+    Activate,
+    /// Synthesize a left click at the pointer. Also moves the text cursor to
+    /// the click point inside editors and text fields.
+    Click,
+}
+
+impl FocusMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FocusMethod::Activate => "activate",
+            FocusMethod::Click => "click",
+        }
+    }
+}
+
+impl std::str::FromStr for FocusMethod {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "activate" => Ok(FocusMethod::Activate),
+            "click" => Ok(FocusMethod::Click),
+            other => Err(format!(
+                "unknown click_to_focus_method '{other}' (expected activate or click)"
             )),
         }
     }

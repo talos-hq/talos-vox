@@ -274,6 +274,15 @@ type_delay_ms = 0
 # compositor and target application finish transferring focus. (default: 50)
 # click_to_focus_delay_ms = 50
 
+# How click_to_focus focuses the hovered window (default: "activate"):
+#   "activate" - activate the window under the pointer without clicking, so the
+#                app keeps its own text cursor where you left it. Supported on
+#                KDE Plasma (KWin), Hyprland, X11 and Windows; elsewhere focus
+#                is left unchanged.
+#   "click"    - send a real left click at the pointer. Also moves the text
+#                cursor to the click point, so text can land mid-sentence.
+# click_to_focus_method = "activate"
+
 # Pre/post output hooks (optional)
 # Commands to run before and after typing output. Useful for compositor integration.
 # Example: Block modifier keys during typing with Hyprland submap:

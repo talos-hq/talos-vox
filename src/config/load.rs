@@ -254,6 +254,12 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, VoxtypeError> {
     if let Ok(val) = std::env::var("VOXTYPE_CLICK_TO_FOCUS") {
         config.output.click_to_focus = parse_bool_env(&val);
     }
+    if let Ok(val) = std::env::var("VOXTYPE_CLICK_TO_FOCUS_METHOD") {
+        match val.parse::<super::FocusMethod>() {
+            Ok(m) => config.output.click_to_focus_method = m,
+            Err(e) => tracing::warn!("Ignoring VOXTYPE_CLICK_TO_FOCUS_METHOD: {e}"),
+        }
+    }
     if let Ok(val) = std::env::var("VOXTYPE_CLICK_TO_FOCUS_DELAY_MS") {
         if let Ok(ms) = val.parse::<u32>() {
             config.output.click_to_focus_delay_ms = ms;

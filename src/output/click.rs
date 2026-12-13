@@ -64,6 +64,21 @@ pub fn resolve_linux_click_order(
 #[async_trait::async_trait]
 pub trait ClickInvoker: Send + Sync {
     async fn left_click(&self, driver_order: Option<&[OutputDriver]>) -> Result<(), String>;
+
+    /// Focus the window under the pointer without any pointer event, so the
+    /// app keeps its own caret. Defaults to the host platform implementation.
+    async fn activate_hovered(&self) -> Result<ActivateOutcome, String> {
+        activate_window_under_pointer().await
+    }
+}
+
+/// Result of activating the window under the pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivateOutcome {
+    /// The hovered window is now active (or already was); names the backend.
+    Activated(&'static str),
+    /// This desktop offers no way to find or activate the hovered window.
+    Unsupported(String),
 }
 
 /// Production click invoker backed by the host platform's input APIs/tools.
@@ -404,4 +419,313 @@ mod tests {
             vec![ClickBackend::Ydotool, ClickBackend::Dotool]
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Activate-under-pointer (no click, caret untouched)
+// ---------------------------------------------------------------------------
+
+/// Activate the window under the pointer on the active OS without clicking.
+pub async fn activate_window_under_pointer() -> Result<ActivateOutcome, String> {
+    #[cfg(target_os = "linux")]
+    {
+        activate_linux().await
+    }
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(activate_windows_blocking)
+            .await
+            .map_err(|e| format!("activation task failed: {e}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Ok(ActivateOutcome::Unsupported(
+            "window activation is not implemented on this platform; set click_to_focus_method = \"click\"".to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn activate_linux() -> Result<ActivateOutcome, String> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        return activate_hyprland().await;
+    }
+    match activate_kwin().await {
+        Ok(()) => return Ok(ActivateOutcome::Activated("kwin")),
+        Err(KwinError::Absent(why)) => tracing::debug!("KWin activation unavailable: {why}"),
+        Err(KwinError::Failed(why)) => return Err(format!("kwin: {why}")),
+    }
+    if crate::output::session::detect() == DisplaySession::X11 {
+        return activate_xdotool().await;
+    }
+    Ok(ActivateOutcome::Unsupported(
+        "compositor exposes no window-under-pointer activation (supported: KWin, Hyprland, X11)"
+            .to_string(),
+    ))
+}
+
+/// KWin script: activate the topmost window under the pointer, if any and not
+/// already active. Runs inside the compositor, so no pointer event is sent.
+pub const KWIN_ACTIVATE_SCRIPT: &str = r#"
+var hits = workspace.windowAt(workspace.cursorPos, 1);
+if (hits.length > 0) {
+    var w = hits[0];
+    if (workspace.activeWindow !== w && w.wantsInput !== false) {
+        workspace.activeWindow = w;
+    }
+}
+"#;
+
+#[cfg(target_os = "linux")]
+enum KwinError {
+    /// KWin is not on the session bus (not a Plasma session).
+    Absent(String),
+    /// KWin is present but the script could not be run.
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
+async fn activate_kwin() -> Result<(), KwinError> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|e| KwinError::Absent(format!("no session bus: {e}")))?;
+    let dbus = zbus::fdo::DBusProxy::new(&conn)
+        .await
+        .map_err(|e| KwinError::Absent(e.to_string()))?;
+    let name = zbus::names::BusName::try_from("org.kde.KWin")
+        .map_err(|e| KwinError::Absent(e.to_string()))?;
+    if !dbus.name_has_owner(name).await.unwrap_or(false) {
+        return Err(KwinError::Absent(
+            "org.kde.KWin not on the session bus".to_string(),
+        ));
+    }
+
+    let plugin = format!(
+        "voxtype-focus-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!("{plugin}.js"));
+    std::fs::write(&path, KWIN_ACTIVATE_SCRIPT)
+        .map_err(|e| KwinError::Failed(format!("write {}: {e}", path.display())))?;
+
+    let result = run_kwin_script(&conn, &path, &plugin).await;
+    let _ = std::fs::remove_file(&path);
+    result.map_err(KwinError::Failed)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_kwin_script(
+    conn: &zbus::Connection,
+    path: &std::path::Path,
+    plugin: &str,
+) -> Result<(), String> {
+    let scripting = zbus::Proxy::new(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
+        .await
+        .map_err(|e| e.to_string())?;
+    let id: i32 = scripting
+        .call("loadScript", &(path.to_string_lossy().as_ref(), plugin))
+        .await
+        .map_err(|e| format!("loadScript: {e}"))?;
+    if id < 0 {
+        return Err(format!("loadScript returned {id}"));
+    }
+    let script_path = format!("/Scripting/Script{id}");
+    let run = async {
+        let script = zbus::Proxy::new(
+            conn,
+            "org.kde.KWin",
+            script_path.as_str(),
+            "org.kde.kwin.Script",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        script
+            .call::<_, _, ()>("run", &())
+            .await
+            .map_err(|e| format!("run: {e}"))
+    }
+    .await;
+    let _: Result<bool, _> = scripting.call("unloadScript", &(plugin,)).await;
+    run
+}
+
+/// One mapped Hyprland client, as reported by `hyprctl clients -j`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct HyprClient {
+    pub address: String,
+    pub at: [i64; 2],
+    pub size: [i64; 2],
+    pub workspace: HyprWorkspaceRef,
+    #[serde(default = "default_true_bool")]
+    pub mapped: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(rename = "focusHistoryID", default)]
+    pub focus_history_id: i64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct HyprWorkspaceRef {
+    pub id: i64,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Pick the Hyprland client under `(x, y)` among those on `visible`
+/// workspaces: floating windows sit above tiled ones, and within a layer the
+/// most recently focused wins.
+pub fn hyprland_window_at(
+    clients: &[HyprClient],
+    visible: &[i64],
+    x: i64,
+    y: i64,
+) -> Option<String> {
+    clients
+        .iter()
+        .filter(|c| c.mapped && !c.hidden && visible.contains(&c.workspace.id))
+        .filter(|c| {
+            x >= c.at[0] && x < c.at[0] + c.size[0] && y >= c.at[1] && y < c.at[1] + c.size[1]
+        })
+        .min_by_key(|c| (!c.floating, c.focus_history_id))
+        .map(|c| c.address.clone())
+}
+
+#[cfg(target_os = "linux")]
+async fn hyprctl_json(args: &[&str]) -> Result<serde_json::Value, String> {
+    let out = tokio::process::Command::new("hyprctl")
+        .arg("-j")
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn hyprctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "hyprctl {} exited with {}",
+            args.join(" "),
+            out.status
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("hyprctl {}: {e}", args.join(" ")))
+}
+
+#[cfg(target_os = "linux")]
+async fn activate_hyprland() -> Result<ActivateOutcome, String> {
+    let pos = hyprctl_json(&["cursorpos"]).await?;
+    let (x, y) = (
+        pos["x"].as_f64().ok_or("cursorpos: missing x")? as i64,
+        pos["y"].as_f64().ok_or("cursorpos: missing y")? as i64,
+    );
+    let monitors = hyprctl_json(&["monitors"]).await?;
+    let mut visible = Vec::new();
+    for m in monitors.as_array().into_iter().flatten() {
+        for key in ["activeWorkspace", "specialWorkspace"] {
+            if let Some(id) = m[key]["id"].as_i64() {
+                if id != 0 {
+                    visible.push(id);
+                }
+            }
+        }
+    }
+    let clients: Vec<HyprClient> = serde_json::from_value(hyprctl_json(&["clients"]).await?)
+        .map_err(|e| format!("hyprctl clients: {e}"))?;
+    let Some(address) = hyprland_window_at(&clients, &visible, x, y) else {
+        return Ok(ActivateOutcome::Activated(
+            "hyprland (no window under pointer)",
+        ));
+    };
+    let out = tokio::process::Command::new("hyprctl")
+        .args(["dispatch", "focuswindow", &format!("address:{address}")])
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn hyprctl: {e}"))?;
+    if out.status.success() {
+        Ok(ActivateOutcome::Activated("hyprland"))
+    } else {
+        Err(format!(
+            "hyprctl dispatch focuswindow exited with {}",
+            out.status
+        ))
+    }
+}
+
+/// Parse the `WINDOW=` line of `xdotool getmouselocation --shell`.
+pub fn parse_xdotool_window(shell: &str) -> Option<u64> {
+    shell
+        .lines()
+        .find_map(|l| l.strip_prefix("WINDOW="))
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|id| *id != 0)
+}
+
+#[cfg(target_os = "linux")]
+async fn activate_xdotool() -> Result<ActivateOutcome, String> {
+    let out = tokio::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn xdotool: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "xdotool getmouselocation exited with {}",
+            out.status
+        ));
+    }
+    let Some(window) = parse_xdotool_window(&String::from_utf8_lossy(&out.stdout)) else {
+        return Ok(ActivateOutcome::Activated(
+            "xdotool (no window under pointer)",
+        ));
+    };
+    let out = tokio::process::Command::new("xdotool")
+        .args(["windowactivate", "--sync", &window.to_string()])
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn xdotool: {e}"))?;
+    if out.status.success() {
+        Ok(ActivateOutcome::Activated("xdotool"))
+    } else {
+        Err(format!("xdotool windowactivate exited with {}", out.status))
+    }
+}
+
+#[cfg(windows)]
+fn activate_windows_blocking() -> Result<ActivateOutcome, String> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, GetForegroundWindow, SetForegroundWindow, WindowFromPoint,
+        GA_ROOT,
+    };
+    // SAFETY: plain Win32 calls with a stack POINT; handles are only compared
+    // and passed back to the same API.
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return Err("GetCursorPos failed".to_string());
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.is_null() {
+            return Ok(ActivateOutcome::Activated(
+                "win32 (no window under pointer)",
+            ));
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let target = if root.is_null() { hit } else { root };
+        if GetForegroundWindow() == target {
+            return Ok(ActivateOutcome::Activated("win32"));
+        }
+        if SetForegroundWindow(target) == 0 {
+            return Err("SetForegroundWindow was refused".to_string());
+        }
+    }
+    Ok(ActivateOutcome::Activated("win32"))
 }

@@ -1132,6 +1132,7 @@ async fn deliver_to_file(
                         modifier_release_timeout: Duration::ZERO,
                         click_to_focus: false,
                         click_to_focus_delay: Duration::ZERO,
+                        focus_method: crate::config::FocusMethod::default(),
                         fallback_to_clipboard: false,
                         driver_order: None,
                     },
@@ -3850,6 +3851,7 @@ impl Daemon {
                         click_to_focus_delay: std::time::Duration::from_millis(
                             output_config.click_to_focus_delay_ms as u64,
                         ),
+                        focus_method: output_config.click_to_focus_method,
                         fallback_to_clipboard: output_config.fallback_to_clipboard,
                         driver_order: output_config.driver_order.as_deref(),
                     };

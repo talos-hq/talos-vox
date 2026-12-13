@@ -3,7 +3,7 @@
 use clap::Parser;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use voxtype::config::{Config, OutputConfig, OutputDriver, OutputMode};
+use voxtype::config::{Config, FocusMethod, OutputConfig, OutputDriver, OutputMode};
 use voxtype::error::OutputError;
 use voxtype::output::click::{resolve_linux_click_order, ClickBackend, ClickInvoker};
 use voxtype::output::session::DisplaySession;
@@ -116,6 +116,7 @@ async fn clicks_before_keystroke_output_when_enabled() {
         modifier_release_timeout: Duration::ZERO,
         click_to_focus: true,
         click_to_focus_delay: Duration::ZERO,
+        focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
     };
@@ -153,6 +154,7 @@ async fn skips_click_for_clipboard_only_chain_and_empty_text() {
         modifier_release_timeout: Duration::ZERO,
         click_to_focus: true,
         click_to_focus_delay: Duration::ZERO,
+        focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
     };
@@ -177,6 +179,7 @@ async fn skips_click_for_clipboard_only_chain_and_empty_text() {
         modifier_release_timeout: Duration::ZERO,
         click_to_focus: true,
         click_to_focus_delay: Duration::ZERO,
+        focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
     };
@@ -208,6 +211,7 @@ async fn click_failure_aborts_keystrokes_and_rescues_to_clipboard() {
         modifier_release_timeout: Duration::ZERO,
         click_to_focus: true,
         click_to_focus_delay: Duration::ZERO,
+        focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
     };
@@ -251,6 +255,7 @@ async fn streaming_session_clicks_only_once_across_multiple_chunks() {
         mode: OutputMode::Type,
         click_to_focus: true,
         click_to_focus_delay_ms: 0,
+        click_to_focus_method: FocusMethod::Click,
         ..Default::default()
     };
     cfg.fallback_to_clipboard = true;
@@ -293,6 +298,7 @@ async fn disabled_click_to_focus_does_not_click() {
         modifier_release_timeout: Duration::ZERO,
         click_to_focus: false,
         click_to_focus_delay: Duration::ZERO,
+        focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
     };
@@ -333,6 +339,7 @@ async fn click_failure_without_clipboard_fallback_skips_rescue_and_hooks() {
         modifier_release_timeout: Duration::ZERO,
         click_to_focus: true,
         click_to_focus_delay: Duration::ZERO,
+        focus_method: FocusMethod::Click,
         fallback_to_clipboard: false,
         driver_order: None,
     };

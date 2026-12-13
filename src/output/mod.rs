@@ -500,6 +500,8 @@ pub struct OutputOptions<'a> {
     pub click_to_focus: bool,
     /// Delay after the focus click before running hooks and keystroke output.
     pub click_to_focus_delay: std::time::Duration,
+    /// Whether click-to-focus activates the hovered window or clicks it.
+    pub focus_method: crate::config::FocusMethod,
     /// Whether to copy text to the clipboard if click-to-focus fails.
     pub fallback_to_clipboard: bool,
     /// Configured driver order (used to honor dotool vs ydotool click preference).
@@ -635,9 +637,34 @@ pub async fn output_with_fallback_with_clicker(
     // running hooks or injecting keystrokes. Fail safe: if the click fails,
     // never inject keystrokes into an unverified focus target.
     if options.click_to_focus && !skip_keystroke_methods && has_keystroke_method {
-        match clicker.left_click(options.driver_order).await {
-            Ok(()) => {
-                if !options.click_to_focus_delay.is_zero() {
+        let focused = match options.focus_method {
+            crate::config::FocusMethod::Click => clicker
+                .left_click(options.driver_order)
+                .await
+                .map(|()| true),
+            crate::config::FocusMethod::Activate => {
+                clicker
+                    .activate_hovered()
+                    .await
+                    .map(|outcome| match outcome {
+                        click::ActivateOutcome::Activated(backend) => {
+                            tracing::debug!("Focus-under-pointer activated via {backend}");
+                            true
+                        }
+                        click::ActivateOutcome::Unsupported(why) => {
+                            // Never fall back to a click here: that would move the
+                            // text cursor, the exact behaviour `activate` avoids.
+                            tracing::debug!(
+                                "Focus-under-pointer unsupported ({why}); leaving focus unchanged"
+                            );
+                            false
+                        }
+                    })
+            }
+        };
+        match focused {
+            Ok(settle) => {
+                if settle && !options.click_to_focus_delay.is_zero() {
                     tokio::time::sleep(options.click_to_focus_delay).await;
                 }
             }
