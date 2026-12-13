@@ -44,8 +44,8 @@ pub use meeting::{
 pub use modes::Mode;
 pub use notification::NotificationConfig;
 pub use output::{
-    default_language_to_layout, AppliedLanguageXkbHint, FileMode, OutputConfig, OutputDriver,
-    OutputMode,
+    default_language_to_layout, AppliedLanguageXkbHint, FileMode, FocusMethod, OutputConfig,
+    OutputDriver, OutputMode,
 };
 pub use profile::{PostProcessConfig, Profile};
 pub use root::Config;

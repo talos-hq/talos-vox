@@ -200,6 +200,10 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
         "  click_to_focus_delay_ms = {}",
         config.output.click_to_focus_delay_ms
     );
+    println!(
+        "  click_to_focus_method = \"{}\"",
+        config.output.click_to_focus_method.as_str()
+    );
 
     println!("\n[output.notification]");
     println!(

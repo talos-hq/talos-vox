@@ -85,6 +85,7 @@ pub(crate) async fn run_paste_last(config: &config::Config) -> anyhow::Result<()
         modifier_release_timeout: std::time::Duration::from_millis(out.modifier_release_timeout_ms),
         click_to_focus: out.click_to_focus,
         click_to_focus_delay: std::time::Duration::from_millis(out.click_to_focus_delay_ms as u64),
+        focus_method: out.click_to_focus_method,
         fallback_to_clipboard: out.fallback_to_clipboard,
         driver_order: out.driver_order.as_deref(),
     };

@@ -507,6 +507,20 @@ pub struct Cli {
     )]
     pub click_to_focus_delay_ms: Option<u32>,
 
+    /// How click-to-focus focuses the hovered window: activate (keep the app's text cursor) or click
+    #[arg(
+        long,
+        value_name = "METHOD",
+        value_parser = ["activate", "click"],
+        help_heading = "Output",
+        hide_short_help = true,
+        long_help = "How click-to-focus focuses the hovered window.\n\
+        activate: activate the window under the pointer without clicking, keeping the app's\n\
+        own text cursor where you left it (default).\n\
+        click: send a real left click, which also moves the text cursor to the pointer."
+    )]
+    pub click_to_focus_method: Option<String>,
+
     // -- Text Processing --
     /// Enable spoken punctuation conversion (e.g., say "period" to get ".")
     #[arg(long, help_heading = "Text Processing")]

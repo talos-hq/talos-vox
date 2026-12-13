@@ -74,6 +74,8 @@ pub struct StreamingSession {
     click_to_focus: bool,
     /// Settle delay after the one-time focus click.
     click_to_focus_delay: Duration,
+    /// Activate the hovered window, or click it.
+    focus_method: crate::config::FocusMethod,
     /// Whether to rescue text to clipboard if click-to-focus fails.
     fallback_to_clipboard: bool,
     /// Configured driver order for Linux click backend preference.
@@ -91,6 +93,7 @@ impl StreamingSession {
             partial: String::new(),
             click_to_focus: false,
             click_to_focus_delay: Duration::ZERO,
+            focus_method: crate::config::FocusMethod::default(),
             fallback_to_clipboard: true,
             driver_order: None,
             focused: false,
@@ -102,6 +105,7 @@ impl StreamingSession {
         Self {
             click_to_focus: config.click_to_focus,
             click_to_focus_delay: Duration::from_millis(config.click_to_focus_delay_ms as u64),
+            focus_method: config.click_to_focus_method,
             fallback_to_clipboard: config.fallback_to_clipboard,
             driver_order: config.driver_order.clone(),
             ..Self::new()
@@ -123,6 +127,7 @@ impl StreamingSession {
             modifier_release_timeout: Duration::ZERO,
             click_to_focus: self.click_to_focus && !self.focused,
             click_to_focus_delay: self.click_to_focus_delay,
+            focus_method: self.focus_method,
             fallback_to_clipboard: self.fallback_to_clipboard,
             driver_order: self.driver_order.as_deref(),
         }
