@@ -1651,6 +1651,15 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Milliseconds to wait after the focus click before sending output hooks and keystrokes.",
     ),
     spec(
+        "output.click_to_focus_method",
+        "output",
+        "click_to_focus_method",
+        closed(&["activate", "click"]),
+        "Output",
+        "Click-to-focus method",
+        "activate focuses the hovered window without clicking, keeping its text cursor; click sends a real click.",
+    ),
+    spec(
         "output.wtype_shift_prefix",
         "output",
         "wtype_shift_prefix",
@@ -2699,6 +2708,7 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "output.modifier_release_timeout_ms" => json!(cfg.output.modifier_release_timeout_ms),
         "output.click_to_focus" => json!(cfg.output.click_to_focus),
         "output.click_to_focus_delay_ms" => json!(cfg.output.click_to_focus_delay_ms),
+        "output.click_to_focus_method" => json!(cfg.output.click_to_focus_method),
         "output.wtype_shift_prefix" => json!(cfg.output.wtype_shift_prefix),
         "output.dotool_xkb_layout" => opt_str(cfg.output.dotool_xkb_layout.as_ref()),
         "output.dotool_xkb_variant" => opt_str(cfg.output.dotool_xkb_variant.as_ref()),
