@@ -283,6 +283,15 @@ type_delay_ms = 0
 #                cursor to the click point, so text can land mid-sentence.
 # click_to_focus_method = "activate"
 
+# Optional sub-target focus hooks (e.g., terminal splits inside Kitty/WezTerm).
+# focus_capture_command runs immediately when recording stops (after the hovered
+# window is activated) and prints an opaque sub-target ID to stdout.
+# focus_recall_command runs right after window recall and before inserting a
+# (possibly late) transcript; a non-zero exit aborts keystrokes and rescues to
+# the clipboard.
+# focus_capture_command = ""
+# focus_recall_command = ""
+
 # Pre/post output hooks (optional)
 # Commands to run before and after typing output. Useful for compositor integration.
 # Example: Block modifier keys during typing with Hyprland submap:

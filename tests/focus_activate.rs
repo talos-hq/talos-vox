@@ -57,6 +57,8 @@ fn opts(method: FocusMethod) -> OutputOptions<'static> {
         focus_method: method,
         fallback_to_clipboard: false,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     }
 }
 

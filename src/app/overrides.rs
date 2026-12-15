@@ -345,6 +345,12 @@ pub(crate) fn apply_cli_overrides(config: &mut config::Config, cli: &Cli) -> Opt
             config.output.click_to_focus_method = m;
         }
     }
+    if let Some(ref cmd) = cli.focus_capture_command {
+        config.output.focus_capture_command = Some(cmd.clone());
+    }
+    if let Some(ref cmd) = cli.focus_recall_command {
+        config.output.focus_recall_command = Some(cmd.clone());
+    }
 
     // VAD overrides
     if cli.vad {

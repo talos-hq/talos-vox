@@ -46,7 +46,7 @@
 
 use crate::config::{OutputConfig, OutputDriver};
 use crate::error::OutputError;
-use crate::output::click::{ClickInvoker, SystemClickInvoker};
+use crate::output::click::{CapturedFocus, ClickInvoker, SystemClickInvoker};
 use crate::output::{output_with_fallback_with_clicker, OutputOptions, TextOutput};
 use crate::text::TextProcessor;
 use std::process::Stdio;
@@ -82,6 +82,11 @@ pub struct StreamingSession {
     driver_order: Option<Vec<OutputDriver>>,
     /// True once the one-time click-to-focus has succeeded in this session.
     focused: bool,
+    /// Optional locked focus target captured for window recall on every arriving
+    /// chunk (including late post-release flushes).
+    captured_focus: Option<CapturedFocus>,
+    /// Optional sub-target recall command (e.g. Kitty split recall).
+    focus_recall_command: Option<String>,
 }
 
 impl StreamingSession {
@@ -97,6 +102,8 @@ impl StreamingSession {
             fallback_to_clipboard: true,
             driver_order: None,
             focused: false,
+            captured_focus: None,
+            focus_recall_command: None,
         }
     }
 
@@ -108,8 +115,20 @@ impl StreamingSession {
             focus_method: config.click_to_focus_method,
             fallback_to_clipboard: config.fallback_to_clipboard,
             driver_order: config.driver_order.clone(),
+            focus_recall_command: config.focus_recall_command.clone(),
             ..Self::new()
         }
+    }
+
+    /// Attach (or clear) a locked focus target so every subsequent chunk recalls
+    /// that exact window and sub-target instead of re-reading the mouse pointer.
+    pub fn set_captured_focus(&mut self, captured: Option<CapturedFocus>) {
+        self.captured_focus = captured;
+    }
+
+    /// True if this streaming session holds a captured target for window recall.
+    pub fn has_captured_focus(&self) -> bool {
+        self.captured_focus.is_some()
     }
 
     fn output_options<'a>(
@@ -117,6 +136,7 @@ impl StreamingSession {
         pre_output_command: Option<&'a str>,
         post_output_command: Option<&'a str>,
     ) -> OutputOptions<'a> {
+        let recall_every_chunk = self.captured_focus.is_some();
         OutputOptions {
             pre_output_command,
             post_output_command,
@@ -125,11 +145,13 @@ impl StreamingSession {
             // applies to one-shot (non-streaming) output only.
             wait_for_modifier_release: false,
             modifier_release_timeout: Duration::ZERO,
-            click_to_focus: self.click_to_focus && !self.focused,
+            click_to_focus: self.click_to_focus && (recall_every_chunk || !self.focused),
             click_to_focus_delay: self.click_to_focus_delay,
             focus_method: self.focus_method,
             fallback_to_clipboard: self.fallback_to_clipboard,
             driver_order: self.driver_order.as_deref(),
+            captured_focus: self.captured_focus.as_ref(),
+            focus_recall_command: self.focus_recall_command.as_deref(),
         }
     }
 

@@ -60,7 +60,8 @@ pub fn resolve_linux_click_order(
 }
 
 /// Abstraction over synthesizing a left click at the current pointer position
-/// so the output pipeline can be unit-tested without generating real input.
+/// or activating/recalling windows so the output pipeline can be unit-tested
+/// without generating real input.
 #[async_trait::async_trait]
 pub trait ClickInvoker: Send + Sync {
     async fn left_click(&self, driver_order: Option<&[OutputDriver]>) -> Result<(), String>;
@@ -69,6 +70,19 @@ pub trait ClickInvoker: Send + Sync {
     /// app keeps its own caret. Defaults to the host platform implementation.
     async fn activate_hovered(&self) -> Result<ActivateOutcome, String> {
         activate_window_under_pointer().await
+    }
+
+    /// Capture a durable handle for the hovered window and activate it
+    /// immediately (at selector/recording finish) so late transcripts can
+    /// recall the exact same target without re-reading the mouse position.
+    async fn capture_and_activate_hovered(&self) -> Result<CaptureOutcome, String> {
+        capture_and_activate_window_under_pointer().await
+    }
+
+    /// Recall a previously captured window before inserting a (possibly late)
+    /// transcript.
+    async fn recall_target(&self, target: &FocusTarget) -> Result<RecallOutcome, String> {
+        recall_captured_target(target).await
     }
 }
 
@@ -79,6 +93,89 @@ pub enum ActivateOutcome {
     Activated(&'static str),
     /// This desktop offers no way to find or activate the hovered window.
     Unsupported(String),
+}
+
+/// Durable handle to a window captured when selection finished, so a late
+/// transcript can recall that exact window even after the pointer moves or
+/// focus switches elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowHandle {
+    /// KDE Plasma / KWin `Window.internalId` UUID string.
+    Kwin { internal_id: String },
+    /// Hyprland client address (e.g. `0x55...`).
+    Hyprland { address: String },
+    /// X11 window ID (`xdotool`).
+    X11 { window_id: u64 },
+    /// Win32 root `HWND` represented as a raw pointer integer.
+    Windows { hwnd: usize },
+}
+
+/// Captured target window (plus optional sub-target such as a Kitty split pane
+/// ID) locked when selection finishes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusTarget {
+    pub handle: WindowHandle,
+    /// Backend name for diagnostics (`kwin`, `hyprland`, `xdotool`, `win32`).
+    pub backend: &'static str,
+    /// Window PID if reported by the compositor.
+    pub pid: Option<u32>,
+    /// Compositor window class / app_id if reported (e.g. `kitty`).
+    pub resource_class: Option<String>,
+    /// Window title / caption if reported.
+    pub title: Option<String>,
+    /// Pointer position inside the window's client rectangle as `[0.0, 1.0]` fractions.
+    pub rel_x: Option<f64>,
+    pub rel_y: Option<f64>,
+    /// True if the window was already active when captured (no focus settle needed).
+    pub already_active: bool,
+    /// Opaque sub-target ID returned by `focus_capture_command` (e.g. Kitty pane ID).
+    pub subtarget: Option<String>,
+}
+
+impl FocusTarget {
+    /// Stable string form of the underlying window handle for env vars / logs.
+    pub fn id_string(&self) -> String {
+        match &self.handle {
+            WindowHandle::Kwin { internal_id } => internal_id.clone(),
+            WindowHandle::Hyprland { address } => address.clone(),
+            WindowHandle::X11 { window_id } => window_id.to_string(),
+            WindowHandle::Windows { hwnd } => format!("0x{hwnd:x}"),
+        }
+    }
+}
+
+/// Result of capturing and immediately activating the hovered window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureOutcome {
+    /// Captured a recallable handle and activated the window (if not already active).
+    Captured(FocusTarget),
+    /// No input-accepting window was under the pointer.
+    NoWindow(&'static str),
+    /// This desktop has no window-under-pointer capture/activation API.
+    Unsupported(String),
+}
+
+/// Result of recalling a previously captured [`FocusTarget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecallOutcome {
+    /// Target window was activated (may have switched desktop / unminimized).
+    Activated(&'static str),
+    /// Target window was already active; no settle delay needed.
+    AlreadyActive(&'static str),
+    /// Target window was closed or no longer accepts input; abort keystroke output.
+    TargetGone(String),
+    /// This platform cannot recall the captured handle.
+    Unsupported(String),
+}
+
+/// Focus state captured when selection finishes, carried alongside a pending
+/// transcription or streaming session until insertion.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CapturedFocus {
+    /// A recallable target window (and optional subtarget) was captured.
+    Target(FocusTarget),
+    /// Focus capture failed — output must fail safe (abort keystrokes + rescue clipboard).
+    Failed(String),
 }
 
 /// Production click invoker backed by the host platform's input APIs/tools.
@@ -700,12 +797,711 @@ async fn activate_xdotool() -> Result<ActivateOutcome, String> {
 
 #[cfg(windows)]
 fn activate_windows_blocking() -> Result<ActivateOutcome, String> {
+    match capture_windows_blocking()? {
+        CaptureOutcome::Captured(_) => Ok(ActivateOutcome::Activated("win32")),
+        CaptureOutcome::NoWindow(_) => Ok(ActivateOutcome::Activated(
+            "win32 (no window under pointer)",
+        )),
+        CaptureOutcome::Unsupported(why) => Ok(ActivateOutcome::Unsupported(why)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immediate target capture (at selector finish) & durable window recall
+// ---------------------------------------------------------------------------
+
+/// KWin script: find the topmost window under the pointer, activate it without
+/// clicking, and report its durable `internalId`, `pid`, `resourceClass`,
+/// `caption`, and fractional pointer coordinates back over D-Bus.
+pub const KWIN_CAPTURE_AND_ACTIVATE_SCRIPT: &str = r#"
+var pos = workspace.cursorPos;
+var hits = workspace.windowAt(pos, 1);
+var out = { status: "none" };
+if (hits.length > 0) {
+    var w = hits[0];
+    if (w && w.wantsInput !== false) {
+        var already = (workspace.activeWindow === w && !w.minimized);
+        if (!already) {
+            if (w.minimized) w.minimized = false;
+            workspace.activeWindow = w;
+        }
+        var r = w.clientGeometry;
+        var relX = (r && r.width > 0) ? (pos.x - r.x) / r.width : 0.5;
+        var relY = (r && r.height > 0) ? (pos.y - r.y) / r.height : 0.5;
+        out = {
+            status: "ok",
+            id: String(w.internalId),
+            pid: w.pid || 0,
+            cls: String(w.resourceClass || ""),
+            title: String(w.caption || ""),
+            rel_x: relX,
+            rel_y: relY,
+            already_active: already
+        };
+    }
+}
+callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report", "@TOKEN@", JSON.stringify(out));
+"#;
+
+/// KWin script: locate a previously captured window by `internalId` in
+/// `workspace.windowList()` and recall focus to it (unminimizing if needed)
+/// without any pointer event. Reports `already_active`, `activated`, or `gone`.
+pub const KWIN_RECALL_SCRIPT: &str = r#"
+var targetId = @TARGET_ID_JSON@;
+var list = workspace.windowList();
+var found = null;
+for (var i = 0; i < list.length; i++) {
+    if (String(list[i].internalId) === targetId) {
+        found = list[i];
+        break;
+    }
+}
+var out = { status: "gone" };
+if (found && found.wantsInput !== false) {
+    if (workspace.activeWindow === found && !found.minimized) {
+        out = { status: "already_active" };
+    } else {
+        if (found.minimized) found.minimized = false;
+        workspace.activeWindow = found;
+        out = { status: "activated" };
+    }
+}
+callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report", "@TOKEN@", JSON.stringify(out));
+"#;
+
+#[derive(serde::Deserialize)]
+struct KwinCapturePayload {
+    status: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    cls: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    rel_x: Option<f64>,
+    #[serde(default)]
+    rel_y: Option<f64>,
+    #[serde(default)]
+    already_active: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct KwinRecallPayload {
+    status: String,
+}
+
+/// Parse the JSON payload returned by [`KWIN_CAPTURE_AND_ACTIVATE_SCRIPT`].
+pub fn parse_kwin_capture_payload(payload: &str) -> Result<CaptureOutcome, String> {
+    let parsed: KwinCapturePayload =
+        serde_json::from_str(payload).map_err(|e| format!("invalid KWin capture JSON: {e}"))?;
+    match parsed.status.as_str() {
+        "ok" if !parsed.id.is_empty() => Ok(CaptureOutcome::Captured(FocusTarget {
+            handle: WindowHandle::Kwin {
+                internal_id: parsed.id,
+            },
+            backend: "kwin",
+            pid: (parsed.pid > 0).then_some(parsed.pid),
+            resource_class: (!parsed.cls.is_empty()).then_some(parsed.cls),
+            title: (!parsed.title.is_empty()).then_some(parsed.title),
+            rel_x: parsed.rel_x,
+            rel_y: parsed.rel_y,
+            already_active: parsed.already_active,
+            subtarget: None,
+        })),
+        "none" => Ok(CaptureOutcome::NoWindow("kwin")),
+        other => Err(format!("unexpected KWin capture status '{other}'")),
+    }
+}
+
+/// Parse the JSON payload returned by [`KWIN_RECALL_SCRIPT`].
+pub fn parse_kwin_recall_payload(payload: &str) -> Result<RecallOutcome, String> {
+    let parsed: KwinRecallPayload =
+        serde_json::from_str(payload).map_err(|e| format!("invalid KWin recall JSON: {e}"))?;
+    match parsed.status.as_str() {
+        "already_active" => Ok(RecallOutcome::AlreadyActive("kwin")),
+        "activated" => Ok(RecallOutcome::Activated("kwin")),
+        "gone" => Ok(RecallOutcome::TargetGone(
+            "captured KWin window is no longer present".to_string(),
+        )),
+        other => Err(format!("unexpected KWin recall status '{other}'")),
+    }
+}
+
+/// Capture a durable handle for the window under the pointer and activate it
+/// immediately without clicking.
+pub async fn capture_and_activate_window_under_pointer() -> Result<CaptureOutcome, String> {
+    #[cfg(target_os = "linux")]
+    {
+        capture_linux().await
+    }
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(capture_windows_blocking)
+            .await
+            .map_err(|e| format!("capture task failed: {e}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Ok(CaptureOutcome::Unsupported(
+            "window capture/activation is not implemented on this platform; set click_to_focus_method = \"click\"".to_string(),
+        ))
+    }
+}
+
+/// Recall a previously captured window without clicking.
+pub async fn recall_captured_target(target: &FocusTarget) -> Result<RecallOutcome, String> {
+    #[cfg(target_os = "linux")]
+    {
+        recall_linux(target).await
+    }
+    #[cfg(windows)]
+    {
+        let handle = target.handle.clone();
+        tokio::task::spawn_blocking(move || recall_windows_blocking(&handle))
+            .await
+            .map_err(|e| format!("recall task failed: {e}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = target;
+        Ok(RecallOutcome::Unsupported(
+            "window recall is not implemented on this platform".to_string(),
+        ))
+    }
+}
+
+/// Run the configured `focus_capture_command` with target metadata in the
+/// environment and return its trimmed stdout as an opaque sub-target ID.
+pub async fn run_focus_capture_hook(
+    command: &str,
+    target: &FocusTarget,
+) -> Result<Option<String>, String> {
+    tracing::debug!("Running focus_capture hook: {}", command);
+    let mut cmd = shell_command(command);
+    apply_target_env(&mut cmd, target);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| "focus_capture hook timed out after 2s".to_string())?
+    .map_err(|e| format!("focus_capture hook failed to execute: {e}"))?;
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(stdout))
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("focus_capture hook exited with {}", output.status)
+        } else {
+            format!("focus_capture hook failed: {stderr}")
+        })
+    }
+}
+
+/// Run the configured `focus_recall_command` with target + sub-target metadata
+/// in the environment. A non-zero exit indicates the sub-target is gone or
+/// unreachable.
+pub async fn run_focus_recall_hook(command: &str, target: &FocusTarget) -> Result<(), String> {
+    tracing::debug!("Running focus_recall hook: {}", command);
+    let mut cmd = shell_command(command);
+    apply_target_env(&mut cmd, target);
+    if let Some(sub) = target.subtarget.as_deref() {
+        cmd.env("VOXTYPE_SUBTARGET", sub);
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| "focus_recall hook timed out after 2s".to_string())?
+    .map_err(|e| format!("focus_recall hook failed to execute: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("focus_recall hook exited with {}", output.status)
+        } else {
+            format!("focus_recall hook failed: {stderr}")
+        })
+    }
+}
+
+fn shell_command(command: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", command]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+fn apply_target_env(cmd: &mut tokio::process::Command, target: &FocusTarget) {
+    cmd.env("VOXTYPE_TARGET_ID", target.id_string());
+    cmd.env(
+        "VOXTYPE_TARGET_PID",
+        target.pid.map(|p| p.to_string()).unwrap_or_default(),
+    );
+    cmd.env(
+        "VOXTYPE_TARGET_CLASS",
+        target.resource_class.as_deref().unwrap_or(""),
+    );
+    cmd.env(
+        "VOXTYPE_TARGET_TITLE",
+        target.title.as_deref().unwrap_or(""),
+    );
+    cmd.env(
+        "VOXTYPE_TARGET_REL_X",
+        target.rel_x.map(|v| format!("{v}")).unwrap_or_default(),
+    );
+    cmd.env(
+        "VOXTYPE_TARGET_REL_Y",
+        target.rel_y.map(|v| format!("{v}")).unwrap_or_default(),
+    );
+}
+
+/// Immediately select and capture the hovered target window (and optional
+/// sub-target via `focus_capture_command`) when the selector/recording
+/// finishes.
+///
+/// For `FocusMethod::Click`, returns `None` so the existing click-at-output
+/// behavior (guarded by `ModifierGuard`) is preserved unchanged.
+pub async fn capture_focus_for_output(
+    clicker: &dyn ClickInvoker,
+    focus_method: crate::config::FocusMethod,
+    settle_delay: std::time::Duration,
+    focus_capture_command: Option<&str>,
+) -> Option<CapturedFocus> {
+    if focus_method != crate::config::FocusMethod::Activate {
+        return None;
+    }
+
+    match clicker.capture_and_activate_hovered().await {
+        Ok(CaptureOutcome::Captured(mut target)) => {
+            tracing::debug!(
+                backend = target.backend,
+                id = %target.id_string(),
+                already_active = target.already_active,
+                "Captured and activated hovered input target"
+            );
+            if !target.already_active && !settle_delay.is_zero() {
+                tokio::time::sleep(settle_delay).await;
+            }
+            if let Some(cmd) = focus_capture_command {
+                match run_focus_capture_hook(cmd, &target).await {
+                    Ok(sub) => {
+                        tracing::debug!(subtarget = ?sub, "focus_capture hook succeeded");
+                        target.subtarget = sub;
+                    }
+                    Err(e) => {
+                        tracing::warn!("{e}");
+                    }
+                }
+            }
+            Some(CapturedFocus::Target(target))
+        }
+        Ok(CaptureOutcome::NoWindow(backend)) => {
+            tracing::debug!("No hovered window to capture via {backend}");
+            None
+        }
+        Ok(CaptureOutcome::Unsupported(why)) => {
+            tracing::debug!("Focus capture unsupported ({why}); leaving focus unchanged");
+            None
+        }
+        Err(reason) => {
+            tracing::warn!("Immediate focus capture failed: {reason}");
+            Some(CapturedFocus::Failed(reason))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod kwin_bridge {
+    use super::{
+        parse_kwin_capture_payload, parse_kwin_recall_payload, run_kwin_script, CaptureOutcome,
+        KwinError, RecallOutcome, KWIN_CAPTURE_AND_ACTIVATE_SCRIPT, KWIN_RECALL_SCRIPT,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, OnceCell};
+
+    type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
+
+    struct BridgeIface {
+        pending: PendingMap,
+    }
+
+    #[zbus::interface(name = "org.voxtype.FocusBridge")]
+    impl BridgeIface {
+        fn report(&self, token: &str, payload: &str) {
+            if let Some(tx) = self.pending.lock().unwrap().remove(token) {
+                let _ = tx.send(payload.to_string());
+            }
+        }
+    }
+
+    struct KwinBridge {
+        conn: zbus::Connection,
+        bus_name: String,
+        pending: PendingMap,
+    }
+
+    static BRIDGE: OnceCell<KwinBridge> = OnceCell::const_new();
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    async fn get_bridge() -> Result<&'static KwinBridge, KwinError> {
+        BRIDGE
+            .get_or_try_init(|| async {
+                let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+                let iface = BridgeIface {
+                    pending: Arc::clone(&pending),
+                };
+                let conn = zbus::connection::Builder::session()
+                    .map_err(|e| KwinError::Absent(format!("no session bus: {e}")))?
+                    .serve_at("/org/voxtype/FocusBridge", iface)
+                    .map_err(|e| KwinError::Failed(format!("serve_at FocusBridge: {e}")))?
+                    .build()
+                    .await
+                    .map_err(|e| KwinError::Absent(format!("session bus connect: {e}")))?;
+                let bus_name = conn
+                    .unique_name()
+                    .ok_or_else(|| KwinError::Failed("session bus has no unique name".to_string()))?
+                    .to_string();
+                Ok(KwinBridge {
+                    conn,
+                    bus_name,
+                    pending,
+                })
+            })
+            .await
+    }
+
+    async fn ensure_kwin_owned(conn: &zbus::Connection) -> Result<(), KwinError> {
+        let dbus = zbus::fdo::DBusProxy::new(conn)
+            .await
+            .map_err(|e| KwinError::Absent(e.to_string()))?;
+        let name = zbus::names::BusName::try_from("org.kde.KWin")
+            .map_err(|e| KwinError::Absent(e.to_string()))?;
+        if !dbus.name_has_owner(name).await.unwrap_or(false) {
+            return Err(KwinError::Absent(
+                "org.kde.KWin not on the session bus".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn run_script_for_reply(script_template: &str) -> Result<String, KwinError> {
+        let bridge = get_bridge().await?;
+        ensure_kwin_owned(&bridge.conn).await?;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("t-{}-{seq}", std::process::id());
+        let plugin = format!("voxtype-focus-bridge-{}-{seq}", std::process::id());
+        let script_body = script_template
+            .replace("@BUS@", &bridge.bus_name)
+            .replace("@TOKEN@", &token);
+
+        let (tx, rx) = oneshot::channel();
+        bridge.pending.lock().unwrap().insert(token.clone(), tx);
+
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("{plugin}.js"));
+        if let Err(e) = std::fs::write(&path, script_body) {
+            bridge.pending.lock().unwrap().remove(&token);
+            return Err(KwinError::Failed(format!("write {}: {e}", path.display())));
+        }
+
+        let run_res = run_kwin_script(&bridge.conn, &path, &plugin).await;
+        let _ = std::fs::remove_file(&path);
+        if let Err(e) = run_res {
+            bridge.pending.lock().unwrap().remove(&token);
+            return Err(KwinError::Failed(e));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(1), rx).await {
+            Ok(Ok(payload)) => Ok(payload),
+            Ok(Err(_)) => Err(KwinError::Failed(
+                "KWin focus callback channel closed".to_string(),
+            )),
+            Err(_) => {
+                bridge.pending.lock().unwrap().remove(&token);
+                Err(KwinError::Failed(
+                    "timed out waiting for KWin focus callback".to_string(),
+                ))
+            }
+        }
+    }
+
+    pub async fn capture_and_activate_kwin() -> Result<CaptureOutcome, KwinError> {
+        let payload = run_script_for_reply(KWIN_CAPTURE_AND_ACTIVATE_SCRIPT).await?;
+        parse_kwin_capture_payload(&payload).map_err(KwinError::Failed)
+    }
+
+    pub async fn recall_kwin(internal_id: &str) -> Result<RecallOutcome, KwinError> {
+        let id_json = serde_json::to_string(internal_id)
+            .map_err(|e| KwinError::Failed(format!("encode target id: {e}")))?;
+        let script = KWIN_RECALL_SCRIPT.replace("@TARGET_ID_JSON@", &id_json);
+        let payload = run_script_for_reply(&script).await?;
+        parse_kwin_recall_payload(&payload).map_err(KwinError::Failed)
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn capture_linux() -> Result<CaptureOutcome, String> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        return capture_hyprland().await;
+    }
+    match kwin_bridge::capture_and_activate_kwin().await {
+        Ok(outcome) => return Ok(outcome),
+        Err(KwinError::Absent(why)) => tracing::debug!("KWin focus capture unavailable: {why}"),
+        Err(KwinError::Failed(why)) => return Err(format!("kwin: {why}")),
+    }
+    if crate::output::session::detect() == DisplaySession::X11 {
+        return capture_xdotool().await;
+    }
+    Ok(CaptureOutcome::Unsupported(
+        "compositor exposes no window-under-pointer capture (supported: KWin, Hyprland, X11)"
+            .to_string(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn recall_linux(target: &FocusTarget) -> Result<RecallOutcome, String> {
+    match &target.handle {
+        WindowHandle::Kwin { internal_id } => match kwin_bridge::recall_kwin(internal_id).await {
+            Ok(outcome) => Ok(outcome),
+            Err(KwinError::Absent(why)) => Ok(RecallOutcome::Unsupported(why)),
+            Err(KwinError::Failed(why)) => Err(format!("kwin: {why}")),
+        },
+        WindowHandle::Hyprland { address } => recall_hyprland(address).await,
+        WindowHandle::X11 { window_id } => recall_xdotool(*window_id).await,
+        WindowHandle::Windows { .. } => Ok(RecallOutcome::Unsupported(
+            "cannot recall Windows handle on Linux".to_string(),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn capture_hyprland() -> Result<CaptureOutcome, String> {
+    let pos = hyprctl_json(&["cursorpos"]).await?;
+    let (x, y) = (
+        pos["x"].as_f64().ok_or("cursorpos: missing x")? as i64,
+        pos["y"].as_f64().ok_or("cursorpos: missing y")? as i64,
+    );
+    let monitors = hyprctl_json(&["monitors"]).await?;
+    let mut visible = Vec::new();
+    for m in monitors.as_array().into_iter().flatten() {
+        for key in ["activeWorkspace", "specialWorkspace"] {
+            if let Some(id) = m[key]["id"].as_i64() {
+                if id != 0 {
+                    visible.push(id);
+                }
+            }
+        }
+    }
+    let clients: Vec<HyprClient> = serde_json::from_value(hyprctl_json(&["clients"]).await?)
+        .map_err(|e| format!("hyprctl clients: {e}"))?;
+    let Some(address) = hyprland_window_at(&clients, &visible, x, y) else {
+        return Ok(CaptureOutcome::NoWindow("hyprland"));
+    };
+    let active_addr = hyprctl_json(&["activewindow"])
+        .await
+        .ok()
+        .and_then(|v| v["address"].as_str().map(str::to_string));
+    let already_active = active_addr.as_deref() == Some(address.as_str());
+    if !already_active {
+        let out = tokio::process::Command::new("hyprctl")
+            .args(["dispatch", "focuswindow", &format!("address:{address}")])
+            .output()
+            .await
+            .map_err(|e| format!("failed to spawn hyprctl: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "hyprctl dispatch focuswindow exited with {}",
+                out.status
+            ));
+        }
+    }
+    let client = clients.iter().find(|c| c.address == address);
+    let (rel_x, rel_y) = client
+        .map(|c| {
+            let rx = if c.size[0] > 0 {
+                (x - c.at[0]) as f64 / c.size[0] as f64
+            } else {
+                0.5
+            };
+            let ry = if c.size[1] > 0 {
+                (y - c.at[1]) as f64 / c.size[1] as f64
+            } else {
+                0.5
+            };
+            (Some(rx), Some(ry))
+        })
+        .unwrap_or((None, None));
+    Ok(CaptureOutcome::Captured(FocusTarget {
+        handle: WindowHandle::Hyprland { address },
+        backend: "hyprland",
+        pid: None,
+        resource_class: None,
+        title: None,
+        rel_x,
+        rel_y,
+        already_active,
+        subtarget: None,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn recall_hyprland(address: &str) -> Result<RecallOutcome, String> {
+    let clients: Vec<HyprClient> = serde_json::from_value(hyprctl_json(&["clients"]).await?)
+        .map_err(|e| format!("hyprctl clients: {e}"))?;
+    if !clients.iter().any(|c| c.address == address && c.mapped) {
+        return Ok(RecallOutcome::TargetGone(format!(
+            "Hyprland window {address} is no longer mapped"
+        )));
+    }
+    let active_addr = hyprctl_json(&["activewindow"])
+        .await
+        .ok()
+        .and_then(|v| v["address"].as_str().map(str::to_string));
+    if active_addr.as_deref() == Some(address) {
+        return Ok(RecallOutcome::AlreadyActive("hyprland"));
+    }
+    let out = tokio::process::Command::new("hyprctl")
+        .args(["dispatch", "focuswindow", &format!("address:{address}")])
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn hyprctl: {e}"))?;
+    if out.status.success() {
+        Ok(RecallOutcome::Activated("hyprland"))
+    } else {
+        Err(format!(
+            "hyprctl dispatch focuswindow exited with {}",
+            out.status
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn capture_xdotool() -> Result<CaptureOutcome, String> {
+    let out = tokio::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn xdotool: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "xdotool getmouselocation exited with {}",
+            out.status
+        ));
+    }
+    let Some(window_id) = parse_xdotool_window(&String::from_utf8_lossy(&out.stdout)) else {
+        return Ok(CaptureOutcome::NoWindow("xdotool"));
+    };
+    let active_id = tokio::process::Command::new("xdotool")
+        .args(["getactivewindow"])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+    let already_active = active_id == Some(window_id);
+    if !already_active {
+        let out = tokio::process::Command::new("xdotool")
+            .args(["windowactivate", "--sync", &window_id.to_string()])
+            .output()
+            .await
+            .map_err(|e| format!("failed to spawn xdotool: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("xdotool windowactivate exited with {}", out.status));
+        }
+    }
+    Ok(CaptureOutcome::Captured(FocusTarget {
+        handle: WindowHandle::X11 { window_id },
+        backend: "xdotool",
+        pid: None,
+        resource_class: None,
+        title: None,
+        rel_x: None,
+        rel_y: None,
+        already_active,
+        subtarget: None,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn recall_xdotool(window_id: u64) -> Result<RecallOutcome, String> {
+    let active_id = tokio::process::Command::new("xdotool")
+        .args(["getactivewindow"])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+    if active_id == Some(window_id) {
+        return Ok(RecallOutcome::AlreadyActive("xdotool"));
+    }
+    let out = tokio::process::Command::new("xdotool")
+        .args(["windowactivate", "--sync", &window_id.to_string()])
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn xdotool: {e}"))?;
+    if out.status.success() {
+        Ok(RecallOutcome::Activated("xdotool"))
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("BadWindow") || stderr.contains("no such window") {
+            Ok(RecallOutcome::TargetGone(format!(
+                "X11 window {window_id} no longer exists"
+            )))
+        } else {
+            Err(format!("xdotool windowactivate exited with {}", out.status))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capture_windows_blocking() -> Result<CaptureOutcome, String> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, GetForegroundWindow, SetForegroundWindow, WindowFromPoint,
-        GA_ROOT,
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        SetForegroundWindow, WindowFromPoint, GA_ROOT,
     };
-    // SAFETY: plain Win32 calls with a stack POINT; handles are only compared
+    // SAFETY: plain Win32 calls with stack POINT/pid; handles are only compared
     // and passed back to the same API.
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
@@ -714,18 +1510,57 @@ fn activate_windows_blocking() -> Result<ActivateOutcome, String> {
         }
         let hit = WindowFromPoint(pt);
         if hit.is_null() {
-            return Ok(ActivateOutcome::Activated(
-                "win32 (no window under pointer)",
-            ));
+            return Ok(CaptureOutcome::NoWindow("win32"));
         }
         let root = GetAncestor(hit, GA_ROOT);
         let target = if root.is_null() { hit } else { root };
+        let already_active = GetForegroundWindow() == target;
+        if !already_active && SetForegroundWindow(target) == 0 {
+            return Err("SetForegroundWindow was refused".to_string());
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, &mut pid);
+        Ok(CaptureOutcome::Captured(FocusTarget {
+            handle: WindowHandle::Windows {
+                hwnd: target as usize,
+            },
+            backend: "win32",
+            pid: (pid > 0).then_some(pid),
+            resource_class: None,
+            title: None,
+            rel_x: None,
+            rel_y: None,
+            already_active,
+            subtarget: None,
+        }))
+    }
+}
+
+#[cfg(windows)]
+fn recall_windows_blocking(handle: &WindowHandle) -> Result<RecallOutcome, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsWindow, SetForegroundWindow,
+    };
+    let WindowHandle::Windows { hwnd } = handle else {
+        return Ok(RecallOutcome::Unsupported(
+            "cannot recall non-Windows handle on Windows".to_string(),
+        ));
+    };
+    let target = *hwnd as HWND;
+    // SAFETY: `IsWindow` validates the captured handle before any activation call.
+    unsafe {
+        if IsWindow(target) == 0 {
+            return Ok(RecallOutcome::TargetGone(format!(
+                "Win32 window 0x{hwnd:x} was closed"
+            )));
+        }
         if GetForegroundWindow() == target {
-            return Ok(ActivateOutcome::Activated("win32"));
+            return Ok(RecallOutcome::AlreadyActive("win32"));
         }
         if SetForegroundWindow(target) == 0 {
             return Err("SetForegroundWindow was refused".to_string());
         }
     }
-    Ok(ActivateOutcome::Activated("win32"))
+    Ok(RecallOutcome::Activated("win32"))
 }
