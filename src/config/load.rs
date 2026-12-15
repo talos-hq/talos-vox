@@ -265,6 +265,12 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, VoxtypeError> {
             config.output.click_to_focus_delay_ms = ms;
         }
     }
+    if let Ok(val) = std::env::var("VOXTYPE_FOCUS_CAPTURE_COMMAND") {
+        config.output.focus_capture_command = if val.is_empty() { None } else { Some(val) };
+    }
+    if let Ok(val) = std::env::var("VOXTYPE_FOCUS_RECALL_COMMAND") {
+        config.output.focus_recall_command = if val.is_empty() { None } else { Some(val) };
+    }
     if let Ok(val) = std::env::var("VOXTYPE_SMART_AUTO_SUBMIT") {
         config.text.smart_auto_submit = parse_bool_env(&val);
     }

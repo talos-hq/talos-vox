@@ -204,6 +204,12 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
         "  click_to_focus_method = \"{}\"",
         config.output.click_to_focus_method.as_str()
     );
+    if let Some(ref cmd) = config.output.focus_capture_command {
+        println!("  focus_capture_command = {:?}", cmd);
+    }
+    if let Some(ref cmd) = config.output.focus_recall_command {
+        println!("  focus_recall_command = {:?}", cmd);
+    }
 
     println!("\n[output.notification]");
     println!(

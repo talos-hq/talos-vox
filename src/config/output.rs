@@ -204,6 +204,23 @@ pub struct OutputConfig {
     /// text cursor to the pointer.
     #[serde(default)]
     pub click_to_focus_method: FocusMethod,
+
+    /// Optional command run immediately when `click_to_focus` captures and
+    /// activates the hovered window (at selector/recording finish). Receives
+    /// `VOXTYPE_TARGET_ID`, `VOXTYPE_TARGET_PID`, `VOXTYPE_TARGET_CLASS`,
+    /// `VOXTYPE_TARGET_TITLE`, `VOXTYPE_TARGET_REL_X`, and `VOXTYPE_TARGET_REL_Y`
+    /// in the environment. Trimmed stdout is stored as an opaque sub-target ID
+    /// (for example, a terminal split pane ID) for later recall.
+    #[serde(default)]
+    pub focus_capture_command: Option<String>,
+
+    /// Optional command run right after recalling the captured OS window and
+    /// before inserting a (possibly late) transcript. Invoked only when
+    /// `focus_capture_command` returned a non-empty sub-target ID, passed via
+    /// `VOXTYPE_SUBTARGET` alongside the `VOXTYPE_TARGET_*` variables. A
+    /// non-zero exit aborts keystroke output and rescues text to the clipboard.
+    #[serde(default)]
+    pub focus_recall_command: Option<String>,
 }
 
 impl Default for OutputConfig {
@@ -240,6 +257,8 @@ impl Default for OutputConfig {
             click_to_focus: false,
             click_to_focus_delay_ms: default_click_to_focus_delay_ms(),
             click_to_focus_method: FocusMethod::default(),
+            focus_capture_command: None,
+            focus_recall_command: None,
         }
     }
 }

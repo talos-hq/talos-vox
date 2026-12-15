@@ -78,6 +78,17 @@ pub(crate) async fn run_paste_last(config: &config::Config) -> anyhow::Result<()
     };
     let out = &config.output;
     let chain = output::create_output_chain(out);
+    let captured_focus = if out.click_to_focus && out.focus_capture_command.is_some() {
+        output::click::capture_focus_for_output(
+            &output::click::SystemClickInvoker,
+            out.click_to_focus_method,
+            std::time::Duration::from_millis(out.click_to_focus_delay_ms as u64),
+            out.focus_capture_command.as_deref(),
+        )
+        .await
+    } else {
+        None
+    };
     let options = output::OutputOptions {
         pre_output_command: out.pre_output_command.as_deref(),
         post_output_command: out.post_output_command.as_deref(),
@@ -88,6 +99,8 @@ pub(crate) async fn run_paste_last(config: &config::Config) -> anyhow::Result<()
         focus_method: out.click_to_focus_method,
         fallback_to_clipboard: out.fallback_to_clipboard,
         driver_order: out.driver_order.as_deref(),
+        captured_focus: captured_focus.as_ref(),
+        focus_recall_command: out.focus_recall_command.as_deref(),
     };
     output::output_with_fallback(&chain, &entry.text, options)
         .await

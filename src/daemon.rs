@@ -278,6 +278,22 @@ async fn end_recording_notification(
     }
 }
 
+/// Fire-and-forget variant of [`end_recording_notification`] so spawning
+/// `notify-send` never delays VAD or transcription start after recording stops.
+fn spawn_end_recording_notification(
+    title: impl Into<String>,
+    body: impl Into<String>,
+    notification_config: &crate::config::NotificationConfig,
+    engine: crate::config::TranscriptionEngine,
+) {
+    let title = title.into();
+    let body = body.into();
+    let notification_config = notification_config.clone();
+    tokio::spawn(async move {
+        end_recording_notification(&title, &body, &notification_config, engine).await;
+    });
+}
+
 /// Whether a transcription task's `JoinError` means the engine that ran it
 /// is suspect. A `JoinError` has exactly two causes: the daemon aborted the
 /// task (a cancel — our own doing, the engine is fine) or the task panicked
@@ -1135,6 +1151,8 @@ async fn deliver_to_file(
                         focus_method: crate::config::FocusMethod::default(),
                         fallback_to_clipboard: false,
                         driver_order: None,
+                        captured_focus: None,
+                        focus_recall_command: None,
                     },
                 )
                 .await
@@ -1199,6 +1217,26 @@ type TranscriberLoadTask = tokio::task::JoinHandle<
     std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
 >;
 
+/// Per-recording overrides and locked focus target captured as soon as the
+/// selector/recording finishes, so late transcripts recall the exact window
+/// (and optional sub-target) and never collide with a subsequent dictation.
+#[derive(Default)]
+struct DeliveryContext {
+    captured_focus: Option<output::click::CapturedFocus>,
+    output_override: Option<OutputOverride>,
+    profile_override: Option<String>,
+    auto_submit_override: Option<bool>,
+    shift_enter_override: Option<bool>,
+    smart_auto_submit_cli: Option<bool>,
+}
+
+/// One in-flight transcription waiting to be delivered into its captured target.
+struct PendingTranscription {
+    task: tokio::task::JoinHandle<TranscriptionResult>,
+    transcriber: Arc<dyn Transcriber>,
+    delivery: DeliveryContext,
+}
+
 /// Main daemon that orchestrates all components
 pub struct Daemon {
     config: Config,
@@ -1256,13 +1294,10 @@ pub struct Daemon {
     // worker. Awaited before transcription so audio capture can start
     // immediately while the worker loads its model in parallel.
     whisper_prepare_task: Option<tokio::task::JoinHandle<()>>,
-    // Background task for transcription (allows cancel during transcription)
-    transcription_task: Option<tokio::task::JoinHandle<TranscriptionResult>>,
-    // Transcriber Arc used for the in-flight transcription_task. Held so the
-    // result handler can query language metadata (e.g. detected language for
-    // keyboard-layout hints to eitype/dotool, see issue #180) after the task
-    // completes. Cleared when transcription_task is taken.
-    active_transcriber: Option<Arc<dyn Transcriber>>,
+    // FIFO queue of in-flight transcriptions, each paired with the focus target
+    // captured immediately when its recording finished so late transcripts
+    // recall the right window/sub-target without blocking new dictations.
+    pending_transcriptions: std::collections::VecDeque<PendingTranscription>,
     // Engine instance preloaded at startup when on_demand_loading is off.
     // Whisper draws its transcriber from model_manager instead; every other
     // engine clones from here. A field rather than a `run()` local so the
@@ -1399,8 +1434,7 @@ impl Daemon {
             override_cache: None,
             override_load_task: None,
             whisper_prepare_task: None,
-            transcription_task: None,
-            active_transcriber: None,
+            pending_transcriptions: std::collections::VecDeque::new(),
             transcriber_preloaded: None,
             eager_chunk_tasks: Vec::new(),
             vad,
@@ -1783,7 +1817,11 @@ impl Daemon {
 
         *audio_capture = Some(capture);
         *streaming_handle = Some(handle);
-        *streaming_session = Some(StreamingSession::with_output_config(&self.config.output));
+        let mut session = StreamingSession::with_output_config(&self.config.output);
+        if file_output_path.is_none() && self.should_capture_focus_for(&output_override, None) {
+            session.set_captured_focus(self.capture_hovered_focus().await);
+        }
+        *streaming_session = Some(session);
         *streaming_chain = Some(output::create_output_chain(&self.config.output));
         *state = State::Streaming {
             started_at: std::time::Instant::now(),
@@ -1881,19 +1919,33 @@ impl Daemon {
             );
             if file_output {
                 tracing::info!("Stopping streaming session (file output); closing capture");
+                self.stop_streaming_capture(audio_capture).await;
             } else {
-                tracing::info!("Stopping streaming session; closing capture and disowning session");
-            }
-            self.stop_streaming_capture(audio_capture).await;
-            if !file_output {
-                // Drop the typing surface synchronously so any
-                // Final/Partial events the backend emits while
-                // draining its internal buffer reach the event-pump
-                // arm with `streaming_session = None` and get
-                // discarded instead of typed into whatever window
-                // has focus by then.
-                *streaming_session = None;
-                *streaming_chain = None;
+                // Capture/lock the hovered target right as the selector finishes
+                // so late trailing finals drain into the recalled window instead
+                // of being dropped or leaking into an unrelated window.
+                let mut locked = streaming_session
+                    .as_ref()
+                    .is_some_and(|s| s.has_captured_focus());
+                if !locked && self.should_capture_focus_for(&None, None) {
+                    let captured = self.capture_hovered_focus().await;
+                    locked = captured.is_some();
+                    if let Some(s) = streaming_session.as_mut() {
+                        s.set_captured_focus(captured);
+                    }
+                }
+                self.stop_streaming_capture(audio_capture).await;
+                if locked {
+                    tracing::info!(
+                        "Stopping streaming session; draining late finals into recalled target"
+                    );
+                } else {
+                    tracing::info!(
+                        "Stopping streaming session; closing capture and disowning session"
+                    );
+                    *streaming_session = None;
+                    *streaming_chain = None;
+                }
             }
         } else if let State::Recording { model_override, .. } = &*state {
             let model_override = model_override.clone();
@@ -1910,28 +1962,48 @@ impl Daemon {
             let duration = state.recording_duration().unwrap_or_default();
             tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
 
-            // Stop audio capture and get remaining samples
-            if let Some(mut capture) = audio_capture.take() {
-                if let Ok(final_samples) = capture.stop().await {
-                    if let State::EagerRecording {
-                        accumulated_audio, ..
-                    } = state
-                    {
-                        accumulated_audio.extend(final_samples);
+            let mut delivery = self.consume_delivery_overrides();
+            let should_focus = self.should_capture_focus_for(
+                &delivery.output_override,
+                delivery.profile_override.as_deref(),
+            );
+            let capture_opt = audio_capture.take();
+            let (stop_result, captured_focus) = tokio::join!(
+                async move {
+                    match capture_opt {
+                        Some(mut c) => Some(c.stop().await),
+                        None => None,
                     }
+                },
+                async {
+                    if should_focus {
+                        self.capture_hovered_focus().await
+                    } else {
+                        None
+                    }
+                }
+            );
+            delivery.captured_focus = captured_focus;
+
+            // Add remaining samples
+            if let Some(Ok(final_samples)) = stop_result {
+                if let State::EagerRecording {
+                    accumulated_audio, ..
+                } = state
+                {
+                    accumulated_audio.extend(final_samples);
                 }
             }
             self.restore_recording_media();
 
             self.play_feedback(SoundEvent::RecordingStop);
 
-            end_recording_notification(
+            spawn_end_recording_notification(
                 "Recording Stopped",
                 "Transcribing...",
                 &self.config.output.notification,
                 self.config.engine,
-            )
-            .await;
+            );
 
             let transcriber = match self
                 .get_transcriber_for_recording(model_override.as_deref())
@@ -1940,16 +2012,20 @@ impl Daemon {
                 Ok(t) => t,
                 Err(()) => {
                     *state = State::Idle;
-                    self.update_state("idle");
+                    self.sync_idle_or_transcribing_state();
                     return;
                 }
             };
 
             self.update_state("transcribing");
 
-            if let Some(text) = self.finish_eager_recording(state, transcriber).await {
+            if let Some(text) = self
+                .finish_eager_recording(state, transcriber.clone())
+                .await
+            {
                 *state = State::Transcribing { audio: Vec::new() };
-                self.handle_transcription_result(state, Ok(Ok(text))).await;
+                self.handle_transcription_result(state, Ok(Ok(text)), Some(transcriber), delivery)
+                    .await;
             } else {
                 tracing::debug!("Eager recording produced empty result");
                 self.reset_to_idle(state).await;
@@ -2183,16 +2259,11 @@ impl Daemon {
             return;
         }
 
-        if matches!(state, State::Transcribing { .. }) {
+        if matches!(state, State::Transcribing { .. }) || !self.pending_transcriptions.is_empty() {
             tracing::info!("Transcription cancelled");
 
-            // Abort the transcription task
-            if let Some(task) = self.transcription_task.take() {
-                task.abort();
-            }
-            // Drop the cloned transcriber Arc so it isn't held until the
-            // next transcription.
-            self.active_transcriber = None;
+            // Abort all in-flight transcription tasks and discard their recall targets.
+            self.abort_pending_transcriptions();
 
             discard_recording_overrides();
             *state = State::Idle;
@@ -3158,6 +3229,75 @@ impl Daemon {
         }
     }
 
+    /// Whether this recording will deliver via keystroke/paste output with
+    /// `click_to_focus` activation enabled (excludes file and clipboard modes).
+    fn should_capture_focus_for(
+        &self,
+        output_override: &Option<OutputOverride>,
+        profile_override: Option<&str>,
+    ) -> bool {
+        if !self.config.output.click_to_focus
+            || self.config.output.click_to_focus_method != crate::config::FocusMethod::Activate
+        {
+            return false;
+        }
+        let effective_mode = match output_override {
+            Some(OutputOverride::FileWithPath(_)) => OutputMode::File,
+            Some(OutputOverride::Mode(m)) => m.clone(),
+            None => profile_override
+                .and_then(|name| self.config.get_profile(name))
+                .and_then(|p| p.output_mode.clone())
+                .unwrap_or_else(|| self.config.output.mode.clone()),
+        };
+        matches!(effective_mode, OutputMode::Type | OutputMode::Paste)
+    }
+
+    /// Capture and immediately activate the hovered window (plus optional
+    /// sub-target hook) so selection finishes as soon as recording stops.
+    async fn capture_hovered_focus(&self) -> Option<output::click::CapturedFocus> {
+        output::click::capture_focus_for_output(
+            &output::click::SystemClickInvoker,
+            self.config.output.click_to_focus_method,
+            Duration::from_millis(self.config.output.click_to_focus_delay_ms as u64),
+            self.config.output.focus_capture_command.as_deref(),
+        )
+        .await
+    }
+
+    /// Consume all per-recording override files at recording stop time so
+    /// back-to-back recordings each keep their own overrides.
+    fn consume_delivery_overrides(&self) -> DeliveryContext {
+        DeliveryContext {
+            captured_focus: None,
+            output_override: read_output_mode_override(),
+            profile_override: read_profile_override()
+                .or_else(|| crate::modes::profile_for(&self.config)),
+            auto_submit_override: read_bool_override("auto_submit"),
+            shift_enter_override: read_bool_override("shift_enter"),
+            smart_auto_submit_cli: read_bool_override("smart_auto_submit"),
+        }
+    }
+
+    /// Reflect whether any background transcriptions remain in flight when
+    /// the recorder itself is idle. Keeps `record stop --wait` and Waybar
+    /// accurate while allowing new recordings to start immediately.
+    fn sync_idle_or_transcribing_state(&self) {
+        if self.pending_transcriptions.is_empty() {
+            self.update_state("idle");
+        } else {
+            self.update_state("transcribing");
+        }
+    }
+
+    /// Abort all queued background transcription tasks.
+    fn abort_pending_transcriptions(&mut self) -> usize {
+        let count = self.pending_transcriptions.len();
+        while let Some(pending) = self.pending_transcriptions.pop_front() {
+            pending.task.abort();
+        }
+        count
+    }
+
     /// Tell a waiting file-mode client that this recording produced nothing.
     ///
     /// Only fires when the transcript would have gone to a file; interactive
@@ -3168,13 +3308,31 @@ impl Daemon {
         }
     }
 
+    /// File-mode empty-outcome helper when overrides were already consumed.
+    fn publish_empty_outcome_for(&self, delivery: &DeliveryContext) {
+        let profile_output_mode = delivery
+            .profile_override
+            .as_deref()
+            .and_then(|name| self.config.get_profile(name))
+            .and_then(|p| p.output_mode.clone());
+        if let Some(path) =
+            self.resolve_file_output_path(&delivery.output_override, profile_output_mode)
+        {
+            write_result_sidecar(&path, &TranscriptOutcome::empty());
+        } else {
+            self.publish_empty_outcome();
+        }
+    }
+
     /// Reset state to idle and run post_output_command to reset compositor submap
     /// Call this when exiting from recording/transcribing without normal output flow
     async fn reset_to_idle(&mut self, state: &mut State) {
-        discard_recording_overrides();
-        self.restore_recording_media();
-        *state = State::Idle;
-        self.update_state("idle");
+        if !state.is_recording() {
+            discard_recording_overrides();
+            self.restore_recording_media();
+            *state = State::Idle;
+            self.sync_idle_or_transcribing_state();
+        }
 
         // Run post_output_command to reset compositor submap
         if let Some(cmd) = &self.config.output.post_output_command {
@@ -3418,7 +3576,7 @@ impl Daemon {
         }
     }
 
-    /// Start transcription task (non-blocking, stores JoinHandle for later completion)
+    /// Start transcription task (non-blocking, queues into `pending_transcriptions`)
     /// Returns true if transcription was started, false if skipped (too short)
     async fn start_transcription_task(
         &mut self,
@@ -3432,21 +3590,37 @@ impl Daemon {
         // Tear down the OSD audio-frame emitter for this session.
         self.stop_level_emitter();
 
+        // Capture per-recording overrides right as the selector/recording
+        // finishes, and activate/capture the hovered window (+ sub-target)
+        // concurrently with stopping audio capture so selection happens at
+        // T=0ms without waiting on audio teardown, notifications, or STT.
+        let mut delivery = self.consume_delivery_overrides();
+        let should_focus = self.should_capture_focus_for(
+            &delivery.output_override,
+            delivery.profile_override.as_deref(),
+        );
+
         // Stop recording before waiting on model loading or doing any
         // transcription work, then restore media immediately.
         if let Some(mut capture) = audio_capture.take() {
-            let stop_result = capture.stop().await;
+            let (stop_result, captured_focus) = tokio::join!(capture.stop(), async {
+                if should_focus {
+                    self.capture_hovered_focus().await
+                } else {
+                    None
+                }
+            });
+            delivery.captured_focus = captured_focus;
             self.restore_recording_media();
 
             self.play_feedback(SoundEvent::RecordingStop);
 
-            end_recording_notification(
+            spawn_end_recording_notification(
                 "Recording Stopped",
                 "Transcribing...",
                 &self.config.output.notification,
                 self.config.engine,
-            )
-            .await;
+            );
 
             match stop_result {
                 Ok(samples) => {
@@ -3458,7 +3632,8 @@ impl Daemon {
                             "Discarding recording shorter than 500 ms ({:.2}s)",
                             audio_duration
                         );
-                        self.publish_empty_outcome();
+                        self.publish_empty_outcome_for(&delivery);
+                        *state = State::Idle;
                         self.reset_to_idle(state).await;
                         return false;
                     }
@@ -3468,7 +3643,8 @@ impl Daemon {
                         match vad.detect(&samples) {
                             Ok(result) if !result.has_speech => {
                                 self.report_no_speech(&result).await;
-                                self.publish_empty_outcome();
+                                self.publish_empty_outcome_for(&delivery);
+                                *state = State::Idle;
                                 self.reset_to_idle(state).await;
                                 return false;
                             }
@@ -3487,9 +3663,6 @@ impl Daemon {
                     }
 
                     tracing::info!("Transcribing {:.1}s of audio...", audio_duration);
-                    *state = State::Transcribing {
-                        audio: samples.clone(),
-                    };
                     self.update_state("transcribing");
 
                     let transcriber = match self
@@ -3498,45 +3671,56 @@ impl Daemon {
                     {
                         Ok(transcriber) => transcriber,
                         Err(()) => {
+                            *state = State::Idle;
                             self.reset_to_idle(state).await;
                             return false;
                         }
                     };
 
-                    // Spawn transcription task (non-blocking)
-                    // Hold an Arc clone so the result handler can query
-                    // post-transcription metadata (e.g. detected language
-                    // for layout hints, issue #180) without re-fetching
-                    // the transcriber.
-                    self.active_transcriber = Some(transcriber.clone());
-                    self.transcription_task = Some(tokio::task::spawn_blocking(move || {
-                        transcriber.transcribe(&samples)
-                    }));
+                    // Spawn transcription task (non-blocking) and immediately
+                    // return the recorder to Idle so the user can start another
+                    // dictation while a late transcript finishes and recalls
+                    // its own captured window/sub-target.
+                    let task_transcriber = transcriber.clone();
+                    let task =
+                        tokio::task::spawn_blocking(move || task_transcriber.transcribe(&samples));
+                    self.pending_transcriptions.push_back(PendingTranscription {
+                        task,
+                        transcriber,
+                        delivery,
+                    });
+                    *state = State::Idle;
+                    self.sync_idle_or_transcribing_state();
                     true
                 }
                 Err(e) => {
                     tracing::warn!("Recording error: {}", e);
+                    *state = State::Idle;
                     self.reset_to_idle(state).await;
                     false
                 }
             }
         } else {
             self.restore_recording_media();
+            *state = State::Idle;
             self.reset_to_idle(state).await;
             false
         }
     }
 
-    /// Handle transcription completion (called when transcription_task completes)
+    /// Handle transcription completion (called when a pending transcription completes)
     async fn handle_transcription_result(
         &mut self,
         state: &mut State,
         result: std::result::Result<TranscriptionResult, tokio::task::JoinError>,
+        active_transcriber: Option<Arc<dyn Transcriber>>,
+        delivery: DeliveryContext,
     ) {
-        self.handle_transcription_result_inner(state, result).await;
+        self.handle_transcription_result_inner(state, result, active_transcriber, delivery)
+            .await;
         // The inner handler owns the last reference to an on-demand
         // transcriber, so by here the model has been dropped.
-        if self.config.on_demand_loading() {
+        if self.config.on_demand_loading() && self.pending_transcriptions.is_empty() {
             release_freed_memory();
         }
     }
@@ -3545,16 +3729,14 @@ impl Daemon {
         &mut self,
         state: &mut State,
         result: std::result::Result<TranscriptionResult, tokio::task::JoinError>,
+        active_transcriber: Option<Arc<dyn Transcriber>>,
+        delivery: DeliveryContext,
     ) {
-        // Take ownership of the transcriber Arc we cloned at spawn time so it
-        // is dropped on every exit path (success, transcription error, or
-        // task error). The Ok(Ok(_)) branch consults it for the language
-        // layout hint before letting it drop.
-        let active_transcriber = self.active_transcriber.take();
         match result {
             Ok(Ok(text)) => {
                 if text.is_empty() {
                     tracing::debug!("Transcription was empty");
+                    self.publish_empty_outcome_for(&delivery);
                     self.reset_to_idle(state).await;
                 } else {
                     tracing::info!("Transcribed: {:?}", text);
@@ -3567,7 +3749,7 @@ impl Daemon {
 
                     // Smart auto-submit: detect "submit" trigger word at end
                     // CLI override (--smart-auto-submit / --no-smart-auto-submit) takes priority
-                    let smart_auto_submit_cli = read_bool_override("smart_auto_submit");
+                    let smart_auto_submit_cli = delivery.smart_auto_submit_cli;
                     let (processed_text, smart_submit) = self
                         .text_processor
                         .detect_submit(&processed_text, smart_auto_submit_cli);
@@ -3578,9 +3760,8 @@ impl Daemon {
                         );
                     }
 
-                    // Check for profile override from CLI flags
-                    let profile_override =
-                        read_profile_override().or_else(|| crate::modes::profile_for(&self.config));
+                    // Check for profile override captured at recording stop
+                    let profile_override = delivery.profile_override;
                     let active_profile = profile_override
                         .as_ref()
                         .and_then(|name| self.config.get_profile(name));
@@ -3687,8 +3868,8 @@ impl Daemon {
                         );
                     }
 
-                    // Check for output mode override from CLI flags
-                    let output_override = read_output_mode_override();
+                    // Output mode override captured at recording stop
+                    let output_override = delivery.output_override;
 
                     // Check if profile specifies output mode override
                     let profile_output_mode = active_profile.and_then(|p| p.output_mode.clone());
@@ -3697,19 +3878,15 @@ impl Daemon {
                     let file_output_path = self
                         .resolve_file_output_path(&output_override, profile_output_mode.clone());
 
-                    // Consume the per-recording boolean overrides before any
-                    // early return below. File output returns without building
-                    // an output chain, and these sentinels used to survive it:
-                    // the next recording (typically the user's own hotkey, in
-                    // type mode) then picked them up. Any client that passes
-                    // --no-auto-submit with --file hit this on every dictation.
-                    let auto_submit_override = read_bool_override("auto_submit");
-                    let shift_enter_override = read_bool_override("shift_enter");
+                    let auto_submit_override = delivery.auto_submit_override;
+                    let shift_enter_override = delivery.shift_enter_override;
 
                     if let Some(output_path) = file_output_path {
-                        *state = State::Outputting {
-                            text: final_text.clone(),
-                        };
+                        if !state.is_recording() {
+                            *state = State::Outputting {
+                                text: final_text.clone(),
+                            };
+                        }
 
                         match self.deliver_file_output(&output_path, &final_text).await {
                             FileDelivery::Written => {
@@ -3741,8 +3918,10 @@ impl Daemon {
                             }
                         }
 
-                        *state = State::Idle;
-                        self.update_state("idle");
+                        if !state.is_recording() {
+                            *state = State::Idle;
+                            self.sync_idle_or_transcribing_state();
+                        }
                         return;
                     }
 
@@ -3835,10 +4014,31 @@ impl Daemon {
 
                     let output_chain = output::create_output_chain(&output_config);
 
-                    // Output the text
-                    *state = State::Outputting {
-                        text: final_text.clone(),
-                    };
+                    // Output the text (recalling the window + sub-target captured
+                    // when the selector finished, then inserting).
+                    if !state.is_recording() {
+                        *state = State::Outputting {
+                            text: final_text.clone(),
+                        };
+                    }
+
+                    // Surface the arrived transcript immediately to the popup
+                    // without blocking recall or insertion.
+                    if self.config.output.notification.on_transcription {
+                        let notify_text = final_text.clone();
+                        let show_engine_icon = self.config.output.notification.show_engine_icon;
+                        let engine = self.config.engine;
+                        let urgency = self.config.output.notification.urgency.clone();
+                        tokio::spawn(async move {
+                            output::send_transcription_notification(
+                                &notify_text,
+                                show_engine_icon,
+                                engine,
+                                &urgency,
+                            )
+                            .await;
+                        });
+                    }
 
                     let output_options = output::OutputOptions {
                         pre_output_command: output_config.pre_output_command.as_deref(),
@@ -3854,6 +4054,8 @@ impl Daemon {
                         focus_method: output_config.click_to_focus_method,
                         fallback_to_clipboard: output_config.fallback_to_clipboard,
                         driver_order: output_config.driver_order.as_deref(),
+                        captured_focus: delivery.captured_focus.as_ref(),
+                        focus_recall_command: output_config.focus_recall_command.as_deref(),
                     };
 
                     if let Err(e) =
@@ -3863,21 +4065,12 @@ impl Daemon {
                         tracing::error!("Output failed: {}", e);
                     } else {
                         self.play_feedback(SoundEvent::TranscriptionComplete);
-
-                        if self.config.output.notification.on_transcription {
-                            // Send notification on successful output
-                            output::send_transcription_notification(
-                                &final_text,
-                                self.config.output.notification.show_engine_icon,
-                                self.config.engine,
-                                &self.config.output.notification.urgency,
-                            )
-                            .await;
-                        }
                     }
 
-                    *state = State::Idle;
-                    self.update_state("idle");
+                    if !state.is_recording() {
+                        *state = State::Idle;
+                        self.sync_idle_or_transcribing_state();
+                    }
                 }
             }
             Ok(Err(e)) => {
@@ -4383,14 +4576,24 @@ impl Daemon {
                         (HotkeyEvent::Released, ActivationMode::PushToTalk) => {
                             tracing::debug!("Received HotkeyEvent::Released (push-to-talk), state.is_recording() = {}", state.is_recording());
                             if state.is_streaming() {
-                                tracing::debug!("Streaming push-to-talk released; closing audio capture and disowning session");
+                                let mut locked = streaming_session
+                                    .as_ref()
+                                    .is_some_and(|s| s.has_captured_focus());
+                                if !locked && self.should_capture_focus_for(&None, None) {
+                                    let captured = self.capture_hovered_focus().await;
+                                    locked = captured.is_some();
+                                    if let Some(s) = streaming_session.as_mut() {
+                                        s.set_captured_focus(captured);
+                                    }
+                                }
                                 self.stop_streaming_capture(&mut audio_capture).await;
-                                // Drop session/chain so the backend's
-                                // post-stop flush emission is dropped at
-                                // the event pump instead of typed.
-                                // Matches the SIGUSR2 stop path.
-                                streaming_session = None;
-                                streaming_chain = None;
+                                if locked {
+                                    tracing::debug!("Streaming push-to-talk released; draining late finals into recalled target");
+                                } else {
+                                    tracing::debug!("Streaming push-to-talk released; closing audio capture and disowning session");
+                                    streaming_session = None;
+                                    streaming_chain = None;
+                                }
                             } else if let State::Recording { model_override, .. } = &state {
                                 let model_override = model_override.clone();
 
@@ -4409,20 +4612,40 @@ impl Daemon {
                                 let duration = state.recording_duration().unwrap_or_default();
                                 tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
 
-                                // Stop audio capture and get remaining samples
-                                if let Some(mut capture) = audio_capture.take() {
-                                    if let Ok(final_samples) = capture.stop().await {
-                                        // Add final samples to accumulated audio
-                                        if let State::EagerRecording { accumulated_audio, .. } = &mut state {
-                                            accumulated_audio.extend(final_samples);
+                                let mut delivery = self.consume_delivery_overrides();
+                                let should_focus = self.should_capture_focus_for(
+                                    &delivery.output_override,
+                                    delivery.profile_override.as_deref(),
+                                );
+                                let capture_opt = audio_capture.take();
+                                let (stop_result, captured_focus) = tokio::join!(
+                                    async move {
+                                        match capture_opt {
+                                            Some(mut c) => Some(c.stop().await),
+                                            None => None,
                                         }
+                                    },
+                                    async {
+                                        if should_focus {
+                                            self.capture_hovered_focus().await
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                );
+                                delivery.captured_focus = captured_focus;
+
+                                if let Some(Ok(final_samples)) = stop_result {
+                                    // Add final samples to accumulated audio
+                                    if let State::EagerRecording { accumulated_audio, .. } = &mut state {
+                                        accumulated_audio.extend(final_samples);
                                     }
                                 }
                                 self.restore_recording_media();
 
                                 self.play_feedback(SoundEvent::RecordingStop);
 
-                                end_recording_notification("Recording Stopped", "Transcribing...", &self.config.output.notification, self.config.engine).await;
+                                spawn_end_recording_notification("Recording Stopped", "Transcribing...", &self.config.output.notification, self.config.engine);
 
                                 let transcriber = match self.get_transcriber_for_recording(
                                     model_override.as_deref(),
@@ -4430,17 +4653,17 @@ impl Daemon {
                                     Ok(t) => t,
                                     Err(()) => {
                                         state = State::Idle;
-                                        self.update_state("idle");
+                                        self.sync_idle_or_transcribing_state();
                                         continue;
                                     }
                                 };
 
                                 self.update_state("transcribing");
 
-                                if let Some(text) = self.finish_eager_recording(&mut state, transcriber).await {
+                                if let Some(text) = self.finish_eager_recording(&mut state, transcriber.clone()).await {
                                     // Move to outputting state and handle via transcription result flow
                                     state = State::Transcribing { audio: Vec::new() };
-                                    self.handle_transcription_result(&mut state, Ok(Ok(text))).await;
+                                    self.handle_transcription_result(&mut state, Ok(Ok(text)), Some(transcriber), delivery).await;
                                 } else {
                                     tracing::debug!("Eager recording produced empty result");
                                     self.reset_to_idle(&mut state).await;
@@ -4518,6 +4741,16 @@ impl Daemon {
                                 }
                             } else if state.is_streaming() {
                                 tracing::info!("Toggle stop while streaming; closing capture");
+                                if streaming_session
+                                    .as_ref()
+                                    .is_some_and(|s| !s.has_captured_focus())
+                                    && self.should_capture_focus_for(&None, None)
+                                {
+                                    let captured = self.capture_hovered_focus().await;
+                                    if let Some(s) = streaming_session.as_mut() {
+                                        s.set_captured_focus(captured);
+                                    }
+                                }
                                 self.stop_streaming_capture(&mut audio_capture).await;
                             } else if let State::Recording { model_override: current_model_override, .. } = &state {
                                 let model_override = current_model_override.clone();
@@ -4538,19 +4771,39 @@ impl Daemon {
                                 let duration = state.recording_duration().unwrap_or_default();
                                 tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
 
-                                // Stop audio capture and get remaining samples
-                                if let Some(mut capture) = audio_capture.take() {
-                                    if let Ok(final_samples) = capture.stop().await {
-                                        if let State::EagerRecording { accumulated_audio, .. } = &mut state {
-                                            accumulated_audio.extend(final_samples);
+                                let mut delivery = self.consume_delivery_overrides();
+                                let should_focus = self.should_capture_focus_for(
+                                    &delivery.output_override,
+                                    delivery.profile_override.as_deref(),
+                                );
+                                let capture_opt = audio_capture.take();
+                                let (stop_result, captured_focus) = tokio::join!(
+                                    async move {
+                                        match capture_opt {
+                                            Some(mut c) => Some(c.stop().await),
+                                            None => None,
                                         }
+                                    },
+                                    async {
+                                        if should_focus {
+                                            self.capture_hovered_focus().await
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                );
+                                delivery.captured_focus = captured_focus;
+
+                                if let Some(Ok(final_samples)) = stop_result {
+                                    if let State::EagerRecording { accumulated_audio, .. } = &mut state {
+                                        accumulated_audio.extend(final_samples);
                                     }
                                 }
                                 self.restore_recording_media();
 
                                 self.play_feedback(SoundEvent::RecordingStop);
 
-                                end_recording_notification("Recording Stopped", "Transcribing...", &self.config.output.notification, self.config.engine).await;
+                                spawn_end_recording_notification("Recording Stopped", "Transcribing...", &self.config.output.notification, self.config.engine);
 
                                 let transcriber = match self.get_transcriber_for_recording(
                                     model_override.as_deref(),
@@ -4558,16 +4811,16 @@ impl Daemon {
                                     Ok(t) => t,
                                     Err(()) => {
                                         state = State::Idle;
-                                        self.update_state("idle");
+                                        self.sync_idle_or_transcribing_state();
                                         continue;
                                     }
                                 };
 
                                 self.update_state("transcribing");
 
-                                if let Some(text) = self.finish_eager_recording(&mut state, transcriber).await {
+                                if let Some(text) = self.finish_eager_recording(&mut state, transcriber.clone()).await {
                                     state = State::Transcribing { audio: Vec::new() };
-                                    self.handle_transcription_result(&mut state, Ok(Ok(text))).await;
+                                    self.handle_transcription_result(&mut state, Ok(Ok(text)), Some(transcriber), delivery).await;
                                 } else {
                                     tracing::debug!("Eager recording produced empty result");
                                     self.reset_to_idle(&mut state).await;
@@ -4632,16 +4885,11 @@ impl Daemon {
                                 }
 
                                 end_recording_notification("Cancelled", "Recording discarded", &self.config.output.notification, self.config.engine).await;
-                            } else if matches!(state, State::Transcribing { .. }) {
+                            } else if matches!(state, State::Transcribing { .. }) || !self.pending_transcriptions.is_empty() {
                                 tracing::info!("Transcription cancelled via hotkey");
 
-                                // Abort the transcription task
-                                if let Some(task) = self.transcription_task.take() {
-                                    task.abort();
-                                }
-                                // Drop the cloned transcriber Arc so it isn't
-                                // held until the next transcription.
-                                self.active_transcriber = None;
+                                // Abort all in-flight transcription tasks and discard recall targets.
+                                self.abort_pending_transcriptions();
 
                                 discard_recording_overrides();
                                 state = State::Idle;
@@ -4845,9 +5093,17 @@ impl Daemon {
 
                             self.update_state("transcribing");
 
-                            if let Some(text) = self.finish_eager_recording(&mut state, transcriber).await {
+                            let mut delivery = self.consume_delivery_overrides();
+                            if self.should_capture_focus_for(
+                                &delivery.output_override,
+                                delivery.profile_override.as_deref(),
+                            ) {
+                                delivery.captured_focus = self.capture_hovered_focus().await;
+                            }
+
+                            if let Some(text) = self.finish_eager_recording(&mut state, transcriber.clone()).await {
                                 state = State::Transcribing { audio: Vec::new() };
-                                self.handle_transcription_result(&mut state, Ok(Ok(text))).await;
+                                self.handle_transcription_result(&mut state, Ok(Ok(text)), Some(transcriber), delivery).await;
                             } else {
                                 tracing::debug!("Eager recording timeout produced empty result");
                                 self.reset_to_idle(&mut state).await;
@@ -4875,7 +5131,9 @@ impl Daemon {
                     // waiting for its poll tick. Apply it first so commands
                     // take effect in the order they were issued; otherwise
                     // this start lands on the still-live session and is lost.
-                    if cancel_applies_to(&state) && check_cancel_requested() {
+                    if (cancel_applies_to(&state) || !self.pending_transcriptions.is_empty())
+                        && check_cancel_requested()
+                    {
                         self.cancel_requested_session(
                             &mut state,
                             &mut audio_capture,
@@ -4960,7 +5218,9 @@ impl Daemon {
                     // Same ordering rule as SIGUSR1: a cancel issued before
                     // this stop discards the recording instead of the stop
                     // transcribing it.
-                    if cancel_applies_to(&state) && check_cancel_requested() {
+                    if (cancel_applies_to(&state) || !self.pending_transcriptions.is_empty())
+                        && check_cancel_requested()
+                    {
                         self.cancel_requested_session(
                             &mut state,
                             &mut audio_capture,
@@ -4979,15 +5239,23 @@ impl Daemon {
                     ).await;
                 }
 
-                // Handle transcription task completion
+                // Handle transcription task completion (FIFO order, each with
+                // its own locked FocusTarget captured at selector finish).
                 result = async {
-                    match self.transcription_task.as_mut() {
-                        Some(task) => task.await,
+                    match self.pending_transcriptions.front_mut() {
+                        Some(pending) => (&mut pending.task).await,
                         None => std::future::pending().await,
                     }
-                }, if self.transcription_task.is_some() => {
-                    self.transcription_task = None;
-                    self.handle_transcription_result(&mut state, result).await;
+                }, if !self.pending_transcriptions.is_empty() => {
+                    if let Some(pending) = self.pending_transcriptions.pop_front() {
+                        self.handle_transcription_result(
+                            &mut state,
+                            result,
+                            Some(pending.transcriber),
+                            pending.delivery,
+                        )
+                        .await;
+                    }
                 }
 
                 // Streaming event pump (active only while State::Streaming).
@@ -5108,7 +5376,7 @@ impl Daemon {
                 }
 
                 // Check for cancel during transcription
-                _ = transcribing_poll.tick(), if matches!(state, State::Transcribing { .. }) => {
+                _ = transcribing_poll.tick(), if matches!(state, State::Transcribing { .. }) || !self.pending_transcriptions.is_empty() => {
                     if check_cancel_requested() {
                         self.cancel_requested_session(
                             &mut state,
@@ -5122,7 +5390,7 @@ impl Daemon {
                 }
 
                 // Clean up stale cancel file when idle and evict idle models
-                _ = tokio::time::sleep(Duration::from_millis(500)), if matches!(state, State::Idle) => {
+                _ = tokio::time::sleep(Duration::from_millis(500)), if matches!(state, State::Idle) && self.pending_transcriptions.is_empty() => {
                     // Silently consume any stale cancel request, unless it
                     // may belong to a start signal that has not landed yet.
                     if !Config::runtime_dir().join(START_REQUEST_FILE).exists() {
@@ -5272,11 +5540,8 @@ impl Daemon {
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = hotkey_listener; // Silence unused variable warning
 
-        // Abort any pending transcription task
-        if let Some(task) = self.transcription_task.take() {
-            task.abort();
-        }
-        self.active_transcriber = None;
+        // Abort any pending transcription tasks
+        self.abort_pending_transcriptions();
 
         // Abort any pending eager chunk tasks
         for (_, task) in self.eager_chunk_tasks.drain(..) {

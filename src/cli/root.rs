@@ -521,6 +521,24 @@ pub struct Cli {
     )]
     pub click_to_focus_method: Option<String>,
 
+    /// Command run immediately on selection finish to capture a sub-target ID (e.g. a split pane)
+    #[arg(
+        long,
+        value_name = "CMD",
+        help_heading = "Output",
+        hide_short_help = true
+    )]
+    pub focus_capture_command: Option<String>,
+
+    /// Command run after window recall and before output to re-select a captured sub-target ID
+    #[arg(
+        long,
+        value_name = "CMD",
+        help_heading = "Output",
+        hide_short_help = true
+    )]
+    pub focus_recall_command: Option<String>,
+
     // -- Text Processing --
     /// Enable spoken punctuation conversion (e.g., say "period" to get ".")
     #[arg(long, help_heading = "Text Processing")]

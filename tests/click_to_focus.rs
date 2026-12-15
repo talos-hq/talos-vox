@@ -119,6 +119,8 @@ async fn clicks_before_keystroke_output_when_enabled() {
         focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     };
 
     output_with_fallback_with_clicker(&chain, "hello world", opts, &clicker, None, false)
@@ -157,6 +159,8 @@ async fn skips_click_for_clipboard_only_chain_and_empty_text() {
         focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     };
     output_with_fallback_with_clicker(&clipboard_chain, "hello", opts, &clicker, None, false)
         .await
@@ -182,6 +186,8 @@ async fn skips_click_for_clipboard_only_chain_and_empty_text() {
         focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     };
     output_with_fallback_with_clicker(&paste_chain, "", opts2, &clicker, None, false)
         .await
@@ -214,6 +220,8 @@ async fn click_failure_aborts_keystrokes_and_rescues_to_clipboard() {
         focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     };
 
     let err = output_with_fallback_with_clicker(
@@ -301,6 +309,8 @@ async fn disabled_click_to_focus_does_not_click() {
         focus_method: FocusMethod::Click,
         fallback_to_clipboard: true,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     };
 
     output_with_fallback_with_clicker(&chain, "plain text", opts, &clicker, None, false)
@@ -342,6 +352,8 @@ async fn click_failure_without_clipboard_fallback_skips_rescue_and_hooks() {
         focus_method: FocusMethod::Click,
         fallback_to_clipboard: false,
         driver_order: None,
+        captured_focus: None,
+        focus_recall_command: None,
     };
 
     let err = output_with_fallback_with_clicker(

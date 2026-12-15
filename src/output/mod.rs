@@ -506,6 +506,12 @@ pub struct OutputOptions<'a> {
     pub fallback_to_clipboard: bool,
     /// Configured driver order (used to honor dotool vs ydotool click preference).
     pub driver_order: Option<&'a [OutputDriver]>,
+    /// Pre-captured focus target locked when selection finished, recalled before
+    /// inserting a (possibly late) transcript without re-reading the mouse cursor.
+    pub captured_focus: Option<&'a click::CapturedFocus>,
+    /// Optional command run after window recall to re-select a captured sub-target
+    /// (e.g. a Kitty split pane ID passed in `VOXTYPE_SUBTARGET`).
+    pub focus_recall_command: Option<&'a str>,
 }
 
 /// Output methods that synthesize keystrokes the compositor can interpret as
@@ -633,36 +639,92 @@ pub async fn output_with_fallback_with_clicker(
         }
     }
 
-    // Focus whatever window and element the pointer is hovering over before
-    // running hooks or injecting keystrokes. Fail safe: if the click fails,
-    // never inject keystrokes into an unverified focus target.
+    // Focus or recall the target window before running hooks or injecting
+    // keystrokes. Fail safe: if focus/recall fails or the captured target is
+    // gone, never inject keystrokes into an unverified window — rescue text to
+    // the clipboard instead.
     if options.click_to_focus && !skip_keystroke_methods && has_keystroke_method {
-        let focused = match options.focus_method {
-            crate::config::FocusMethod::Click => clicker
-                .left_click(options.driver_order)
-                .await
-                .map(|()| true),
-            crate::config::FocusMethod::Activate => {
-                clicker
-                    .activate_hovered()
+        let focus_result: Result<bool, String> = if let Some(captured) = options.captured_focus {
+            match captured {
+                click::CapturedFocus::Failed(reason) => Err(reason.clone()),
+                click::CapturedFocus::Target(target) => match clicker.recall_target(target).await {
+                    Ok(click::RecallOutcome::AlreadyActive(backend)) => {
+                        tracing::debug!(
+                            id = %target.id_string(),
+                            "Captured target already active via {backend}"
+                        );
+                        if target.subtarget.is_some() {
+                            if let Some(cmd) = options.focus_recall_command {
+                                click::run_focus_recall_hook(cmd, target)
+                                    .await
+                                    .map(|()| false)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    Ok(click::RecallOutcome::Activated(backend)) => {
+                        tracing::debug!(
+                            id = %target.id_string(),
+                            "Recalled captured target via {backend}"
+                        );
+                        if !options.click_to_focus_delay.is_zero() {
+                            tokio::time::sleep(options.click_to_focus_delay).await;
+                        }
+                        if target.subtarget.is_some() {
+                            if let Some(cmd) = options.focus_recall_command {
+                                click::run_focus_recall_hook(cmd, target)
+                                    .await
+                                    .map(|()| false)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    Ok(click::RecallOutcome::Unsupported(why)) => {
+                        tracing::debug!(
+                            "Window recall unsupported ({why}); leaving focus unchanged"
+                        );
+                        Ok(false)
+                    }
+                    Ok(click::RecallOutcome::TargetGone(why)) => {
+                        Err(format!("target window unavailable: {why}"))
+                    }
+                    Err(reason) => Err(reason),
+                },
+            }
+        } else {
+            match options.focus_method {
+                crate::config::FocusMethod::Click => clicker
+                    .left_click(options.driver_order)
                     .await
-                    .map(|outcome| match outcome {
-                        click::ActivateOutcome::Activated(backend) => {
-                            tracing::debug!("Focus-under-pointer activated via {backend}");
-                            true
-                        }
-                        click::ActivateOutcome::Unsupported(why) => {
-                            // Never fall back to a click here: that would move the
-                            // text cursor, the exact behaviour `activate` avoids.
-                            tracing::debug!(
-                                "Focus-under-pointer unsupported ({why}); leaving focus unchanged"
-                            );
-                            false
-                        }
-                    })
+                    .map(|()| true),
+                crate::config::FocusMethod::Activate => {
+                    clicker
+                        .activate_hovered()
+                        .await
+                        .map(|outcome| match outcome {
+                            click::ActivateOutcome::Activated(backend) => {
+                                tracing::debug!("Focus-under-pointer activated via {backend}");
+                                true
+                            }
+                            click::ActivateOutcome::Unsupported(why) => {
+                                // Never fall back to a click here: that would move the
+                                // text cursor, the exact behaviour `activate` avoids.
+                                tracing::debug!(
+                                    "Focus-under-pointer unsupported ({why}); leaving focus unchanged"
+                                );
+                                false
+                            }
+                        })
+                }
             }
         };
-        match focused {
+        match focus_result {
             Ok(settle) => {
                 if settle && !options.click_to_focus_delay.is_zero() {
                     tokio::time::sleep(options.click_to_focus_delay).await;
@@ -670,17 +732,17 @@ pub async fn output_with_fallback_with_clicker(
             }
             Err(reason) => {
                 tracing::warn!(
-                    "Click-to-focus failed ({reason}); aborting keystroke output to avoid sending text to the wrong window"
+                    "Focus/recall failed ({reason}); aborting keystroke output to avoid sending text to the wrong window"
                 );
                 let rescued = options.fallback_to_clipboard
                     && rescue_to_clipboard(chain, &normalized_text, rescue_clipboard).await;
                 if notify_on_click_failure {
                     let body = if rescued {
                         format!(
-                            "Click-to-focus failed ({reason}); transcription copied to clipboard."
+                            "Focus recall failed ({reason}); transcription copied to clipboard."
                         )
                     } else {
-                        format!("Click-to-focus failed ({reason}); output aborted.")
+                        format!("Focus recall failed ({reason}); output aborted.")
                     };
                     crate::notification::send("Voxtype", &body).await;
                 }
