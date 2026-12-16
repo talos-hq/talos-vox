@@ -814,31 +814,35 @@ fn activate_windows_blocking() -> Result<ActivateOutcome, String> {
 /// clicking, and report its durable `internalId`, `pid`, `resourceClass`,
 /// `caption`, and fractional pointer coordinates back over D-Bus.
 pub const KWIN_CAPTURE_AND_ACTIVATE_SCRIPT: &str = r#"
-var pos = workspace.cursorPos;
-var hits = workspace.windowAt(pos, 1);
 var out = { status: "none" };
-if (hits.length > 0) {
-    var w = hits[0];
-    if (w && w.wantsInput !== false) {
-        var already = (workspace.activeWindow === w && !w.minimized);
-        if (!already) {
-            if (w.minimized) w.minimized = false;
-            workspace.activeWindow = w;
+try {
+    var pos = workspace.cursorPos;
+    var hits = workspace.windowAt(pos, 1);
+    if (hits.length > 0) {
+        var w = hits[0];
+        if (w && w.wantsInput !== false) {
+            var already = (workspace.activeWindow === w && !w.minimized);
+            if (!already) {
+                if (w.minimized) w.minimized = false;
+                workspace.activeWindow = w;
+            }
+            var r = w.clientGeometry;
+            var relX = (r && r.width > 0) ? (pos.x - r.x) / r.width : 0.5;
+            var relY = (r && r.height > 0) ? (pos.y - r.y) / r.height : 0.5;
+            out = {
+                status: "ok",
+                id: String(w.internalId),
+                pid: w.pid || 0,
+                cls: String(w.resourceClass || ""),
+                title: String(w.caption || ""),
+                rel_x: relX,
+                rel_y: relY,
+                already_active: already
+            };
         }
-        var r = w.clientGeometry;
-        var relX = (r && r.width > 0) ? (pos.x - r.x) / r.width : 0.5;
-        var relY = (r && r.height > 0) ? (pos.y - r.y) / r.height : 0.5;
-        out = {
-            status: "ok",
-            id: String(w.internalId),
-            pid: w.pid || 0,
-            cls: String(w.resourceClass || ""),
-            title: String(w.caption || ""),
-            rel_x: relX,
-            rel_y: relY,
-            already_active: already
-        };
     }
+} catch (e) {
+    out = { status: "error", error: String(e) };
 }
 callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report", "@TOKEN@", JSON.stringify(out));
 "#;
@@ -847,24 +851,28 @@ callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report
 /// `workspace.windowList()` and recall focus to it (unminimizing if needed)
 /// without any pointer event. Reports `already_active`, `activated`, or `gone`.
 pub const KWIN_RECALL_SCRIPT: &str = r#"
-var targetId = @TARGET_ID_JSON@;
-var list = workspace.windowList();
-var found = null;
-for (var i = 0; i < list.length; i++) {
-    if (String(list[i].internalId) === targetId) {
-        found = list[i];
-        break;
-    }
-}
 var out = { status: "gone" };
-if (found && found.wantsInput !== false) {
-    if (workspace.activeWindow === found && !found.minimized) {
-        out = { status: "already_active" };
-    } else {
-        if (found.minimized) found.minimized = false;
-        workspace.activeWindow = found;
-        out = { status: "activated" };
+try {
+    var targetId = @TARGET_ID_JSON@;
+    var list = workspace.windowList();
+    var found = null;
+    for (var i = 0; i < list.length; i++) {
+        if (String(list[i].internalId) === targetId) {
+            found = list[i];
+            break;
+        }
     }
+    if (found && found.wantsInput !== false) {
+        if (workspace.activeWindow === found && !found.minimized) {
+            out = { status: "already_active" };
+        } else {
+            if (found.minimized) found.minimized = false;
+            workspace.activeWindow = found;
+            out = { status: "activated" };
+        }
+    }
+} catch (e) {
+    out = { status: "error", error: String(e) };
 }
 callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report", "@TOKEN@", JSON.stringify(out));
 "#;
@@ -886,11 +894,15 @@ struct KwinCapturePayload {
     rel_y: Option<f64>,
     #[serde(default)]
     already_active: bool,
+    #[serde(default)]
+    error: String,
 }
 
 #[derive(serde::Deserialize)]
 struct KwinRecallPayload {
     status: String,
+    #[serde(default)]
+    error: String,
 }
 
 /// Parse the JSON payload returned by [`KWIN_CAPTURE_AND_ACTIVATE_SCRIPT`].
@@ -912,6 +924,7 @@ pub fn parse_kwin_capture_payload(payload: &str) -> Result<CaptureOutcome, Strin
             subtarget: None,
         })),
         "none" => Ok(CaptureOutcome::NoWindow("kwin")),
+        "error" => Err(format!("KWin capture script error: {}", parsed.error)),
         other => Err(format!("unexpected KWin capture status '{other}'")),
     }
 }
@@ -926,6 +939,7 @@ pub fn parse_kwin_recall_payload(payload: &str) -> Result<RecallOutcome, String>
         "gone" => Ok(RecallOutcome::TargetGone(
             "captured KWin window is no longer present".to_string(),
         )),
+        "error" => Err(format!("KWin recall script error: {}", parsed.error)),
         other => Err(format!("unexpected KWin recall status '{other}'")),
     }
 }
@@ -983,13 +997,13 @@ pub async fn run_focus_capture_hook(
     let mut cmd = shell_command(command);
     apply_target_env(&mut cmd, target);
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(4),
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output(),
     )
     .await
-    .map_err(|_| "focus_capture hook timed out after 2s".to_string())?
+    .map_err(|_| "focus_capture hook timed out after 4s".to_string())?
     .map_err(|e| format!("focus_capture hook failed to execute: {e}"))?;
 
     if output.status.success() {
@@ -1020,13 +1034,13 @@ pub async fn run_focus_recall_hook(command: &str, target: &FocusTarget) -> Resul
         cmd.env("VOXTYPE_SUBTARGET", sub);
     }
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(4),
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output(),
     )
     .await
-    .map_err(|_| "focus_recall hook timed out after 2s".to_string())?
+    .map_err(|_| "focus_recall hook timed out after 4s".to_string())?
     .map_err(|e| format!("focus_recall hook failed to execute: {e}"))?;
 
     if output.status.success() {
@@ -1138,8 +1152,8 @@ pub async fn capture_focus_for_output(
 #[cfg(target_os = "linux")]
 mod kwin_bridge {
     use super::{
-        parse_kwin_capture_payload, parse_kwin_recall_payload, run_kwin_script, CaptureOutcome,
-        KwinError, RecallOutcome, KWIN_CAPTURE_AND_ACTIVATE_SCRIPT, KWIN_RECALL_SCRIPT,
+        parse_kwin_capture_payload, parse_kwin_recall_payload, CaptureOutcome, KwinError,
+        RecallOutcome, KWIN_CAPTURE_AND_ACTIVATE_SCRIPT, KWIN_RECALL_SCRIPT,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1235,25 +1249,73 @@ mod kwin_bridge {
             return Err(KwinError::Failed(format!("write {}: {e}", path.display())));
         }
 
-        let run_res = run_kwin_script(&bridge.conn, &path, &plugin).await;
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = run_res {
+        // Keep the KWin script loaded until the `callDBus` callback arrives:
+        // calling `unloadScript` before awaiting `rx` tears down the JS engine
+        // while `callDBus` is still queued under CPU load, dropping the reply.
+        let scripting = zbus::Proxy::new(
+            &bridge.conn,
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+        )
+        .await
+        .map_err(|e| {
             bridge.pending.lock().unwrap().remove(&token);
-            return Err(KwinError::Failed(e));
-        }
+            let _ = std::fs::remove_file(&path);
+            KwinError::Failed(e.to_string())
+        })?;
 
-        match tokio::time::timeout(Duration::from_secs(1), rx).await {
-            Ok(Ok(payload)) => Ok(payload),
-            Ok(Err(_)) => Err(KwinError::Failed(
-                "KWin focus callback channel closed".to_string(),
-            )),
-            Err(_) => {
+        let id: i32 = match scripting
+            .call(
+                "loadScript",
+                &(path.to_string_lossy().as_ref(), plugin.as_str()),
+            )
+            .await
+        {
+            Ok(id) if id >= 0 => id,
+            Ok(id) => {
                 bridge.pending.lock().unwrap().remove(&token);
-                Err(KwinError::Failed(
+                let _ = std::fs::remove_file(&path);
+                return Err(KwinError::Failed(format!("loadScript returned {id}")));
+            }
+            Err(e) => {
+                bridge.pending.lock().unwrap().remove(&token);
+                let _ = std::fs::remove_file(&path);
+                return Err(KwinError::Failed(format!("loadScript: {e}")));
+            }
+        };
+
+        let script_path = format!("/Scripting/Script{id}");
+        let result = async {
+            let script = zbus::Proxy::new(
+                &bridge.conn,
+                "org.kde.KWin",
+                script_path.as_str(),
+                "org.kde.kwin.Script",
+            )
+            .await
+            .map_err(|e| KwinError::Failed(e.to_string()))?;
+            script
+                .call::<_, _, ()>("run", &())
+                .await
+                .map_err(|e| KwinError::Failed(format!("run: {e}")))?;
+
+            match tokio::time::timeout(Duration::from_secs(3), rx).await {
+                Ok(Ok(payload)) => Ok(payload),
+                Ok(Err(_)) => Err(KwinError::Failed(
+                    "KWin focus callback channel closed".to_string(),
+                )),
+                Err(_) => Err(KwinError::Failed(
                     "timed out waiting for KWin focus callback".to_string(),
-                ))
+                )),
             }
         }
+        .await;
+
+        bridge.pending.lock().unwrap().remove(&token);
+        let _: Result<bool, _> = scripting.call("unloadScript", &(plugin.as_str(),)).await;
+        let _ = std::fs::remove_file(&path);
+        result
     }
 
     pub async fn capture_and_activate_kwin() -> Result<CaptureOutcome, KwinError> {
