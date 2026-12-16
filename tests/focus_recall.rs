@@ -477,4 +477,11 @@ fn kwin_capture_and_recall_scripts_and_parsers() {
         parse_kwin_recall_payload(r#"{"status":"gone"}"#).unwrap(),
         RecallOutcome::TargetGone(_)
     ));
+
+    assert!(KWIN_CAPTURE_AND_ACTIVATE_SCRIPT.contains("catch (e)"));
+    assert!(KWIN_RECALL_SCRIPT.contains("catch (e)"));
+    let cap_err = parse_kwin_capture_payload(r#"{"status":"error","error":"boom"}"#).unwrap_err();
+    assert!(cap_err.contains("boom"), "unexpected error: {cap_err}");
+    let rec_err = parse_kwin_recall_payload(r#"{"status":"error","error":"oops"}"#).unwrap_err();
+    assert!(rec_err.contains("oops"), "unexpected error: {rec_err}");
 }
