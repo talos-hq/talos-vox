@@ -33,6 +33,11 @@ pub struct ParakeetConfig {
     #[serde(default = "default_on_demand_loading")]
     pub on_demand_loading: bool,
 
+    /// Number of ONNX Runtime intra-op CPU threads for preprocessing and
+    /// CPU-assigned graph ops. `None` uses parakeet-rs's default (4).
+    #[serde(default)]
+    pub threads: Option<usize>,
+
     /// Use the cache-aware streaming pipeline (parakeet-rs `ParakeetUnified`)
     /// instead of the batch CTC/TDT models. When true, voxtype emits live
     /// partial transcripts during recording and types the final transcript
@@ -76,6 +81,7 @@ impl Default for ParakeetConfig {
             model: "parakeet-tdt-0.6b-v3".to_string(),
             model_type: None, // Auto-detect
             on_demand_loading: false,
+            threads: None,
             streaming: false,
             streaming_chunk_secs: default_streaming_chunk_secs(),
             streaming_left_context_secs: default_streaming_left_context_secs(),

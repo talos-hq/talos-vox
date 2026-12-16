@@ -615,7 +615,7 @@ pub async fn output_with_fallback_with_clicker(
     // from the osascript output path.
     #[cfg(target_os = "linux")]
     if options.wait_for_modifier_release && has_keystroke_method {
-        let mut guard = modifier_guard::ModifierGuard::new();
+        let mut guard = modifier_guard::ModifierGuard::cached();
         if guard
             .wait_for_release(options.modifier_release_timeout)
             .await

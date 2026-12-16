@@ -119,6 +119,9 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
             "  on_demand_loading = {}",
             parakeet_config.on_demand_loading
         );
+        if let Some(threads) = parakeet_config.threads {
+            println!("  threads = {}", threads);
+        }
     } else {
         println!("  (not configured)");
     }

@@ -20,6 +20,17 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+/// Effective delay in milliseconds between copying to clipboard and sending
+/// the paste keystroke. Uses `pre_type_delay_ms` when explicitly set, falling
+/// back to 100 ms when zero for conservative clipboard-settle reliability.
+pub fn effective_pre_paste_delay_ms(pre_type_delay_ms: u32) -> u32 {
+    if pre_type_delay_ms > 0 {
+        pre_type_delay_ms
+    } else {
+        100
+    }
+}
+
 /// Keystroke-capable drivers, in the order tried when the configured
 /// `driver_order` doesn't name any of them. dotool/clipboard/xclip have no
 /// keystroke-simulation path, so they never appear here.
@@ -861,11 +872,7 @@ impl TextOutput for PasteOutput {
 
         // Pre-paste delay to ensure clipboard is set before pasting
         // Default to 100ms if not configured (minimum needed for reliability)
-        let delay = if self.pre_type_delay_ms > 0 {
-            self.pre_type_delay_ms
-        } else {
-            100
-        };
+        let delay = effective_pre_paste_delay_ms(self.pre_type_delay_ms);
         tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
 
         // Step 2: Simulate paste keystroke

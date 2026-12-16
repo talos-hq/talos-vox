@@ -16,8 +16,18 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use voxtype::{config, cpu, Cli, Commands};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(voxtype::daemon_worker_threads(available))
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     // Install SIGILL handler early to catch illegal instruction crashes
     // and provide a helpful error message instead of core dumping
     cpu::install_sigill_handler();

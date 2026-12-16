@@ -277,6 +277,13 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, VoxtypeError> {
     if let Ok(val) = std::env::var("VOXTYPE_FILTER_FILLERS") {
         config.text.filter_filler_words = parse_bool_env(&val);
     }
+    if let Ok(val) = std::env::var("VOXTYPE_PARAKEET_THREADS") {
+        if let Ok(threads) = val.parse::<usize>() {
+            if threads > 0 {
+                config.parakeet.get_or_insert_with(Default::default).threads = Some(threads);
+            }
+        }
+    }
 
     Ok(config)
 }

@@ -59,10 +59,15 @@ impl ParakeetTranscriber {
         // Configure execution provider based on feature flags. If the GPU
         // provider can't create a session (e.g. its arena can't allocate on a
         // nearly full card), load on CPU instead (#4).
-        let gpu_config = build_execution_config();
+        let gpu_config = build_execution_config(config.threads);
+        let cpu_config = cpu_execution_config(config.threads);
         let model =
             super::gpu_fallback::init_with_cpu_fallback("Parakeet", gpu_config.is_some(), |gpu| {
-                let exec_config = if gpu { gpu_config.clone() } else { None };
+                let exec_config = if gpu {
+                    gpu_config.clone()
+                } else {
+                    cpu_config.clone()
+                };
                 load_model(model_type, &model_path, exec_config)
             })?;
 
@@ -72,7 +77,13 @@ impl ParakeetTranscriber {
             start.elapsed().as_secs_f32()
         );
 
-        Ok(Self { model, model_type })
+        let transcriber = Self { model, model_type };
+        // Warm up cuDNN/cuBLAS workspaces and ONNX graph execution right after
+        // model load so the first user dictation doesn't pay a 0.5–0.9s spike.
+        super::run_warmup("Parakeet", |samples| {
+            transcriber.transcribe(samples).map(|_| ())
+        });
+        Ok(transcriber)
     }
 }
 
@@ -297,18 +308,38 @@ impl Transcriber for ParakeetTranscriber {
     }
 }
 
+/// Build CPU fallback execution config with optional intra-op thread count.
+pub(super) fn cpu_execution_config(threads: Option<usize>) -> Option<ExecutionConfig> {
+    threads.map(|t| ExecutionConfig::new().with_intra_threads(t.max(1)))
+}
+
+#[cfg(any(
+    feature = "parakeet-cuda",
+    feature = "parakeet-tensorrt",
+    feature = "parakeet-migraphx"
+))]
+fn apply_threads(cfg: ExecutionConfig, threads: Option<usize>) -> ExecutionConfig {
+    match threads {
+        Some(t) => cfg.with_intra_threads(t.max(1)),
+        None => cfg,
+    }
+}
+
 /// Build execution config based on compile-time feature flags
 // Each GPU block below returns early so the next one is skipped; with a
 // single GPU feature enabled, its block is the last statement and the
 // `return`s are redundant, but they're needed when several are enabled.
 #[allow(clippy::needless_return)]
-pub(super) fn build_execution_config() -> Option<ExecutionConfig> {
+pub(super) fn build_execution_config(threads: Option<usize>) -> Option<ExecutionConfig> {
     #[cfg(feature = "parakeet-cuda")]
     {
         if cuda_usable() {
             super::onnx_ep::keep_ort_environment_until_exit();
             tracing::info!("Configuring CUDA execution provider for NVIDIA GPU acceleration");
-            return Some(ExecutionConfig::new().with_execution_provider(ExecutionProvider::Cuda));
+            return Some(apply_threads(
+                ExecutionConfig::new().with_execution_provider(ExecutionProvider::Cuda),
+                threads,
+            ));
         }
         tracing::warn!("CUDA not available or incompatible, falling back to CPU inference");
         return None;
@@ -319,9 +350,10 @@ pub(super) fn build_execution_config() -> Option<ExecutionConfig> {
         if cuda_usable() {
             super::onnx_ep::keep_ort_environment_until_exit();
             tracing::info!("Configuring TensorRT execution provider for NVIDIA GPU acceleration");
-            return Some(
+            return Some(apply_threads(
                 ExecutionConfig::new().with_execution_provider(ExecutionProvider::TensorRT),
-            );
+                threads,
+            ));
         }
         tracing::warn!("CUDA not available or incompatible, falling back to CPU inference");
         return None;
@@ -331,7 +363,10 @@ pub(super) fn build_execution_config() -> Option<ExecutionConfig> {
     {
         super::onnx_ep::keep_ort_environment_until_exit();
         tracing::info!("Configuring MIGraphX execution provider for AMD GPU acceleration");
-        return Some(ExecutionConfig::new().with_execution_provider(ExecutionProvider::MIGraphX));
+        return Some(apply_threads(
+            ExecutionConfig::new().with_execution_provider(ExecutionProvider::MIGraphX),
+            threads,
+        ));
     }
 
     #[cfg(not(any(
@@ -340,6 +375,7 @@ pub(super) fn build_execution_config() -> Option<ExecutionConfig> {
         feature = "parakeet-migraphx"
     )))]
     {
+        let _ = threads;
         None
     }
 }
