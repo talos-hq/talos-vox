@@ -107,6 +107,11 @@ pub struct WhisperConfig {
     #[serde(default = "default_eager_chunk_secs")]
     pub eager_chunk_secs: f32,
 
+    /// Trailing-pause duration (ms) after >= 500 ms of speech that triggers an
+    /// early eager chunk dispatch while recording continues (0 disables).
+    #[serde(default = "default_eager_pause_flush_ms")]
+    pub eager_pause_flush_ms: u32,
+
     /// No longer used: eager chunks are cut at the quietest point near the
     /// chunk length and never overlap. Kept so existing configs still parse.
     #[serde(default = "default_eager_overlap_secs")]
@@ -286,6 +291,7 @@ impl Default for WhisperConfig {
             context_window_optimization: default_context_window_optimization(),
             eager_processing: false,
             eager_chunk_secs: default_eager_chunk_secs(),
+            eager_pause_flush_ms: default_eager_pause_flush_ms(),
             eager_overlap_secs: default_eager_overlap_secs(),
             streaming: false,
             streaming_interval_secs: default_streaming_interval_secs(),
@@ -331,6 +337,10 @@ fn default_cold_model_timeout() -> u64 {
 
 fn default_eager_chunk_secs() -> f32 {
     5.0
+}
+
+fn default_eager_pause_flush_ms() -> u32 {
+    300
 }
 
 fn default_eager_overlap_secs() -> f32 {

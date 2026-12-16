@@ -151,6 +151,17 @@ pub struct AudioFeedbackConfig {
     /// Volume level (0.0 to 1.0)
     #[serde(default = "default_volume")]
     pub volume: f32,
+
+    /// Wait for the start cue (plus `start_cue_tail_ms`) to finish before
+    /// opening the microphone. Prevents speaker bleed into capture; set to
+    /// `false` on headphone setups to open the mic immediately.
+    #[serde(default = "default_wait_for_start_cue")]
+    pub wait_for_start_cue: bool,
+
+    /// Extra milliseconds to wait after the start cue finishes draining before
+    /// opening the microphone (ignored when `wait_for_start_cue = false`).
+    #[serde(default = "default_start_cue_tail_ms")]
+    pub start_cue_tail_ms: u32,
 }
 
 fn default_sound_theme() -> String {
@@ -161,12 +172,22 @@ fn default_volume() -> f32 {
     0.7
 }
 
+fn default_wait_for_start_cue() -> bool {
+    true
+}
+
+fn default_start_cue_tail_ms() -> u32 {
+    75
+}
+
 impl Default for AudioFeedbackConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             theme: default_sound_theme(),
             volume: default_volume(),
+            wait_for_start_cue: default_wait_for_start_cue(),
+            start_cue_tail_ms: default_start_cue_tail_ms(),
         }
     }
 }

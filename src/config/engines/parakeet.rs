@@ -64,15 +64,15 @@ pub struct ParakeetConfig {
 }
 
 fn default_streaming_chunk_secs() -> f32 {
-    0.5
+    0.56
 }
 
 fn default_streaming_left_context_secs() -> f32 {
-    1.5
+    5.6
 }
 
 fn default_streaming_right_context_secs() -> f32 {
-    0.5
+    0.56
 }
 
 impl Default for ParakeetConfig {

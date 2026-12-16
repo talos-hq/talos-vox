@@ -336,6 +336,17 @@ mod tests {
         assert!(cfg.validate().is_ok());
     }
 
+    #[test]
+    fn parakeet_config_defaults_pass_unified_streaming_validation() {
+        let pk = ParakeetConfig::default();
+        let cfg = UnifiedStreamingConfig {
+            chunk_secs: pk.streaming_chunk_secs,
+            left_context_secs: pk.streaming_left_context_secs,
+            right_context_secs: pk.streaming_right_context_secs,
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
     /// Regression for #442: enabling streaming on a known non-streaming model
     /// (e.g. `parakeet-tdt-0.6b-v3`) must fail early in `new()` with a
     /// message that names the model and points the user at the

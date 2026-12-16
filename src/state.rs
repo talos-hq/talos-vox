@@ -40,6 +40,8 @@ pub enum State {
         model_override: Option<String>,
         /// Accumulated audio samples during recording
         accumulated_audio: AudioBuffer,
+        /// Sample index in `accumulated_audio` already dispatched as chunks
+        committed_samples: usize,
         /// Number of chunks already sent for transcription
         chunks_sent: usize,
         /// Results received from completed chunk transcriptions
@@ -250,6 +252,7 @@ mod tests {
             started_at: Instant::now(),
             model_override: None,
             accumulated_audio: vec![],
+            committed_samples: 0,
             chunks_sent: 2,
             chunk_results: vec![],
             tasks_in_flight: 1,
@@ -317,6 +320,7 @@ mod tests {
             started_at: Instant::now(),
             model_override: None,
             accumulated_audio: vec![],
+            committed_samples: 0,
             chunks_sent: 0,
             chunk_results: vec![],
             tasks_in_flight: 0,
@@ -330,6 +334,7 @@ mod tests {
             started_at: Instant::now(),
             model_override: None,
             accumulated_audio: vec![],
+            committed_samples: 0,
             chunks_sent: 3,
             chunk_results: vec![],
             tasks_in_flight: 2,
