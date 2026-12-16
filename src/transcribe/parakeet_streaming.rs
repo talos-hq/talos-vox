@@ -32,7 +32,7 @@
 //! commit happening at hotkey release. Mid-recording incremental typing
 //! (commit-on-pause) is a follow-up once VAD-segmentation lands.
 
-use super::parakeet::{build_execution_config, resolve_model_path};
+use super::parakeet::{build_execution_config, cpu_execution_config, resolve_model_path};
 use super::streaming::{StreamHandle, StreamingEvent, StreamingTranscriber};
 use super::{TimedSegment, Transcriber};
 use crate::config::ParakeetConfig;
@@ -100,12 +100,17 @@ impl ParakeetStreamingTranscriber {
         let start = std::time::Instant::now();
 
         // Fall back to CPU if the GPU provider can't create a session (#4).
-        let gpu_config = build_execution_config();
+        let gpu_config = build_execution_config(config.threads);
+        let cpu_config = cpu_execution_config(config.threads);
         let handle = super::gpu_fallback::init_with_cpu_fallback(
             "Parakeet streaming",
             gpu_config.is_some(),
             |gpu| {
-                let exec_config = if gpu { gpu_config.clone() } else { None };
+                let exec_config = if gpu {
+                    gpu_config.clone()
+                } else {
+                    cpu_config.clone()
+                };
                 ParakeetUnifiedHandle::load(&model_path, exec_config).map_err(|e| {
                     TranscribeError::InitFailed(format!(
                         "Parakeet streaming (ParakeetUnified) init failed: {}\n\n\
@@ -150,11 +155,15 @@ impl ParakeetStreamingTranscriber {
             streaming_config.right_context_secs,
         );
 
-        Ok(Self {
+        let transcriber = Self {
             handle,
             streaming_config,
             batch: Mutex::new(batch),
-        })
+        };
+        super::run_warmup("Parakeet streaming", |samples| {
+            transcriber.transcribe(samples).map(|_| ())
+        });
+        Ok(transcriber)
     }
 }
 

@@ -446,6 +446,16 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Load the model when recording starts and unload at idle, trading first-keystroke latency for memory.",
     )
     .for_onnx_engine("parakeet"),
+    spec(
+        "parakeet.threads",
+        "parakeet",
+        "threads",
+        KeyType::Int { min: 1, max: 256 },
+        "Engine",
+        "Threads",
+        "ONNX Runtime intra-op CPU threads for Parakeet preprocessing and CPU ops. Unset uses default (4).",
+    )
+    .for_onnx_engine("parakeet"),
     // moonshine
     spec(
         "moonshine.model",
@@ -2537,6 +2547,10 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         },
         "parakeet.on_demand_loading" => json!(pk().on_demand_loading),
         "parakeet.streaming" => json!(pk().streaming),
+        "parakeet.threads" => match pk().threads {
+            Some(n) => json!(n),
+            None => Json::Null,
+        },
 
         "moonshine.model" => json!(mn().model),
         "moonshine.quantized" => json!(mn().quantized),

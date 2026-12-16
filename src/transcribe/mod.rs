@@ -28,6 +28,36 @@ pub mod worker;
 pub use sliding_window::{SlidingWindowConfig, SlidingWindowStreamingTranscriber};
 pub use streaming::{SegmentId, StreamHandle, StreamingEvent, StreamingTranscriber};
 
+/// Half-second of 16 kHz silence used to warm up ONNX Runtime / CUDA kernels
+/// and workspace allocations right after model load so the first dictation
+/// does not pay a 0.5–0.9 s cold-JIT spike.
+pub const PARAKEET_WARMUP_SAMPLES: usize = 8_000;
+
+/// Execute a single silent warmup inference against a newly loaded model.
+/// Warmup failures are logged and swallowed so startup never fails if a
+/// dummy silent clip cannot be decoded.
+pub fn run_warmup<E: std::fmt::Display>(
+    label: &str,
+    infer: impl FnOnce(&[f32]) -> Result<(), E>,
+) -> bool {
+    let start = std::time::Instant::now();
+    let silence = vec![0.0_f32; PARAKEET_WARMUP_SAMPLES];
+    match infer(&silence) {
+        Ok(()) => {
+            tracing::info!(
+                "{} warmup completed in {:.2}s",
+                label,
+                start.elapsed().as_secs_f32()
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("{} warmup failed (continuing): {}", label, e);
+            false
+        }
+    }
+}
+
 /// Shared log-mel filterbank feature extraction for ONNX-based ASR engines
 #[cfg(any(
     feature = "sensevoice",

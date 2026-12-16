@@ -87,6 +87,13 @@ pub mod hotkey_macos;
 #[cfg(any(windows, test))]
 pub mod hotkey_windows;
 pub mod local_ipc;
+
+/// Bound the Tokio runtime worker pool so high-core workstations (e.g. 64–128
+/// hardware threads) do not spawn dozens of idle runtime workers for an
+/// event-driven dictation daemon.
+pub fn daemon_worker_threads(available: usize) -> usize {
+    available.clamp(2, 8)
+}
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod meeting;
