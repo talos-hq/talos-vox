@@ -1199,6 +1199,9 @@ mod kwin_bridge {
                     .build()
                     .await
                     .map_err(|e| KwinError::Absent(format!("session bus connect: {e}")))?;
+                // Verify org.kde.KWin once on bridge startup rather than
+                // paying an extra D-Bus round-trip on every capture/recall.
+                ensure_kwin_owned(&conn).await?;
                 let bus_name = conn
                     .unique_name()
                     .ok_or_else(|| KwinError::Failed("session bus has no unique name".to_string()))?
@@ -1228,7 +1231,6 @@ mod kwin_bridge {
 
     async fn run_script_for_reply(script_template: &str) -> Result<String, KwinError> {
         let bridge = get_bridge().await?;
-        ensure_kwin_owned(&bridge.conn).await?;
 
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let token = format!("t-{}-{seq}", std::process::id());
@@ -1313,8 +1315,12 @@ mod kwin_bridge {
         .await;
 
         bridge.pending.lock().unwrap().remove(&token);
-        let _: Result<bool, _> = scripting.call("unloadScript", &(plugin.as_str(),)).await;
-        let _ = std::fs::remove_file(&path);
+        // Detach script unload and temp-file cleanup so capture/recall return
+        // the millisecond KWin's callDBus reply lands.
+        tokio::spawn(async move {
+            let _: Result<bool, _> = scripting.call("unloadScript", &(plugin.as_str(),)).await;
+            let _ = std::fs::remove_file(&path);
+        });
         result
     }
 

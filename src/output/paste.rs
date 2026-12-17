@@ -16,7 +16,10 @@ use crate::config::OutputDriver;
 use crate::error::OutputError;
 use crate::output::find_ydotool_socket;
 use crate::output::xclip::copy_to_x11_clipboard;
+use std::future::Future;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -28,6 +31,18 @@ pub fn effective_pre_paste_delay_ms(pre_type_delay_ms: u32) -> u32 {
         pre_type_delay_ms
     } else {
         100
+    }
+}
+
+/// Effective inter-key delay in milliseconds passed via `-d` to `ydotool key`
+/// for a single paste chord (e.g. Shift+Insert). When `type_delay_ms` is 0,
+/// omitting `-d` makes `ydotool 1.0.4` fall back to its built-in 12 ms delay
+/// (~50 ms across 4 events); passing `-d 1` keeps key ordering intact in ~6 ms.
+pub fn effective_ydotool_paste_delay_ms(type_delay_ms: u32) -> u32 {
+    if type_delay_ms > 0 {
+        type_delay_ms
+    } else {
+        1
     }
 }
 
@@ -224,9 +239,9 @@ fn key_name_to_evdev(name: &str) -> Result<u16, String> {
 
 /// Clipboard content with MIME type for restoration
 #[derive(Clone)]
-struct ClipboardContent {
-    data: Vec<u8>,
-    mime_type: String,
+pub struct ClipboardContent {
+    pub data: Vec<u8>,
+    pub mime_type: String,
 }
 
 impl std::fmt::Debug for ClipboardContent {
@@ -236,6 +251,133 @@ impl std::fmt::Debug for ClipboardContent {
             .field("data", &format!("[{} bytes]", self.data.len()))
             .finish()
     }
+}
+
+struct PendingClipboardRestore {
+    generation: u64,
+    original: ClipboardContent,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct ClipboardRestoreState {
+    next_generation: u64,
+    pending: Option<PendingClipboardRestore>,
+}
+
+/// Coordinates non-blocking, generation-tracked clipboard restoration across
+/// consecutive paste operations.
+///
+/// When a paste finishes, restoration runs on a background task after
+/// `restore_clipboard_delay_ms` so `PasteOutput::output` returns immediately
+/// after the paste keystroke. If a second paste starts before the timer fires,
+/// the pending task is cancelled and the true original clipboard is reused
+/// without re-reading the temporary pasted transcript from the clipboard.
+pub struct ClipboardRestoreCoordinator {
+    state: Mutex<ClipboardRestoreState>,
+}
+
+impl ClipboardRestoreCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ClipboardRestoreState {
+                next_generation: 0,
+                pending: None,
+            }),
+        }
+    }
+
+    pub fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<ClipboardRestoreCoordinator>> = OnceLock::new();
+        GLOBAL
+            .get_or_init(|| Arc::new(ClipboardRestoreCoordinator::new()))
+            .clone()
+    }
+
+    /// Reuse an in-flight saved original clipboard (cancelling its restore
+    /// timer), or fall back to reading the current clipboard via `read_fn`.
+    pub async fn take_pending_or_read<F, Fut>(
+        &self,
+        read_fn: F,
+    ) -> Result<Option<ClipboardContent>, OutputError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<ClipboardContent>, OutputError>>,
+    {
+        if let Some(pending) = self.state.lock().unwrap().pending.take() {
+            pending.handle.abort();
+            tracing::debug!("Reusing pending original clipboard from cancelled restore");
+            return Ok(Some(pending.original));
+        }
+        read_fn().await
+    }
+
+    /// Cancel any pending background restore without restoring (for example
+    /// when a focus failure rescues the transcript to the clipboard).
+    pub fn cancel_pending(&self) {
+        if let Some(pending) = self.state.lock().unwrap().pending.take() {
+            pending.handle.abort();
+        }
+    }
+
+    /// Schedule a non-blocking clipboard restoration after `delay`.
+    pub fn schedule_restore<F, Fut>(
+        self: &Arc<Self>,
+        content: ClipboardContent,
+        delay: Duration,
+        restore_fn: F,
+    ) where
+        F: FnOnce(ClipboardContent) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(prev) = guard.pending.take() {
+            prev.handle.abort();
+        }
+        guard.next_generation = guard.next_generation.wrapping_add(1);
+        let generation = guard.next_generation;
+        let coord = Arc::clone(self);
+        let content_for_task = content.clone();
+
+        let handle = tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let active = {
+                let mut state = coord.state.lock().unwrap();
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.generation == generation)
+                {
+                    state.pending = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if active {
+                restore_fn(content_for_task).await;
+            }
+        });
+
+        guard.pending = Some(PendingClipboardRestore {
+            generation,
+            original: content,
+            handle,
+        });
+    }
+}
+
+impl Default for ClipboardRestoreCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct PreparedPaste {
+    text_to_paste: String,
+    original_clipboard: Option<ClipboardContent>,
+    copied_at: Option<Instant>,
 }
 
 /// Paste-based text output (clipboard + paste keystroke)
@@ -258,6 +400,10 @@ pub struct PasteOutput {
     /// tried for the paste keystroke and the auto-submit Enter. Derived from
     /// `[output] driver_order`; see [`resolve_keystroke_driver_order`].
     driver_order: Vec<OutputDriver>,
+    /// Clipboard state pre-saved/pre-copied concurrently with focus recall.
+    prepared: tokio::sync::Mutex<Option<PreparedPaste>>,
+    /// Shared coordinator for non-blocking background clipboard restoration.
+    restore_coordinator: Arc<ClipboardRestoreCoordinator>,
 }
 
 impl PasteOutput {
@@ -297,7 +443,110 @@ impl PasteOutput {
             restore_clipboard,
             restore_clipboard_delay_ms,
             driver_order,
+            prepared: tokio::sync::Mutex::new(None),
+            restore_coordinator: ClipboardRestoreCoordinator::global(),
         }
+    }
+
+    /// Format the exact string copied to clipboard (including optional append_text).
+    fn format_text_to_paste(&self, text: &str) -> String {
+        if let Some(ref append) = self.append_text {
+            format!("{}{}", text, append)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// Restore clipboard content using wl-copy (Wayland) or xclip (X11 fallback).
+    async fn restore_clipboard_content_static(
+        content: &ClipboardContent,
+    ) -> Result<(), OutputError> {
+        if std::env::var("WAYLAND_DISPLAY").is_ok() {
+            match Self::restore_clipboard_wl_copy_static(content).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::debug!("wl-copy restore failed, trying xclip: {}", e);
+                }
+            }
+        }
+        Self::restore_clipboard_xclip_static(content).await
+    }
+
+    async fn restore_clipboard_wl_copy_static(
+        content: &ClipboardContent,
+    ) -> Result<(), OutputError> {
+        let mut child = Command::new("wl-copy")
+            .arg("--type")
+            .arg(&content.mime_type)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    OutputError::WlCopyNotFound
+                } else {
+                    OutputError::InjectionFailed(e.to_string())
+                }
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&content.data)
+                .await
+                .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
+            drop(stdin);
+        }
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
+
+        if !status.success() {
+            return Err(OutputError::InjectionFailed(
+                "wl-copy exited with error during restore".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn restore_clipboard_xclip_static(content: &ClipboardContent) -> Result<(), OutputError> {
+        let mut child = Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    OutputError::XclipNotFound
+                } else {
+                    OutputError::InjectionFailed(e.to_string())
+                }
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&content.data)
+                .await
+                .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
+            drop(stdin);
+        }
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
+
+        if !status.success() {
+            return Err(OutputError::InjectionFailed(
+                "xclip exited with error during restore".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Copy text to clipboard, dispatching by session type.
@@ -489,102 +738,12 @@ impl PasteOutput {
     }
 
     /// Restore clipboard content using wl-copy or xclip
+    #[allow(dead_code)]
     async fn restore_clipboard_content(
         &self,
         content: &ClipboardContent,
     ) -> Result<(), OutputError> {
-        // Try wl-copy first (Wayland)
-        if std::env::var("WAYLAND_DISPLAY").is_ok() {
-            match self.restore_clipboard_wl_copy(content).await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    tracing::debug!("wl-copy restore failed, trying xclip: {}", e);
-                }
-            }
-        }
-
-        // Fallback to xclip
-        self.restore_clipboard_xclip(content).await
-    }
-
-    /// Restore clipboard using wl-copy with MIME type preservation
-    async fn restore_clipboard_wl_copy(
-        &self,
-        content: &ClipboardContent,
-    ) -> Result<(), OutputError> {
-        let mut child = Command::new("wl-copy")
-            .arg("--type")
-            .arg(&content.mime_type)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    OutputError::WlCopyNotFound
-                } else {
-                    OutputError::InjectionFailed(e.to_string())
-                }
-            })?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&content.data)
-                .await
-                .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
-            drop(stdin);
-        }
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
-
-        if !status.success() {
-            return Err(OutputError::InjectionFailed(
-                "wl-copy exited with error during restore".to_string(),
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Restore clipboard using xclip
-    async fn restore_clipboard_xclip(&self, content: &ClipboardContent) -> Result<(), OutputError> {
-        let mut child = Command::new("xclip")
-            .args(["-selection", "clipboard"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    OutputError::XclipNotFound
-                } else {
-                    OutputError::InjectionFailed(e.to_string())
-                }
-            })?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&content.data)
-                .await
-                .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
-            drop(stdin);
-        }
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| OutputError::InjectionFailed(e.to_string()))?;
-
-        if !status.success() {
-            return Err(OutputError::InjectionFailed(
-                "xclip exited with error during restore".to_string(),
-            ));
-        }
-
-        Ok(())
+        Self::restore_clipboard_content_static(content).await
     }
 
     /// Check if wtype is available
@@ -680,22 +839,18 @@ impl PasteOutput {
             OutputError::CtrlVFailed(format!("Cannot convert keystroke for ydotool: {}", e))
         })?;
 
+        let key_delay_ms = effective_ydotool_paste_delay_ms(self.type_delay_ms);
         tracing::debug!(
-            "Running: ydotool key {}, {}ms",
-            args.join(" "),
-            self.type_delay_ms
+            "Running: ydotool key -d {} {}",
+            key_delay_ms,
+            args.join(" ")
         );
 
         let mut cmd = Command::new("ydotool");
         if let Some(socket) = find_ydotool_socket() {
             cmd.env("YDOTOOL_SOCKET", socket);
         }
-        cmd.arg("key");
-
-        // Only add delay parameter if configured
-        if self.type_delay_ms > 0 {
-            cmd.arg("-d").arg(self.type_delay_ms.to_string());
-        }
+        cmd.arg("key").arg("-d").arg(key_delay_ms.to_string());
 
         let output = cmd
             .args(&args)
@@ -835,24 +990,20 @@ impl PasteOutput {
 
 #[async_trait::async_trait]
 impl TextOutput for PasteOutput {
-    async fn output(&self, text: &str) -> Result<(), OutputError> {
+    async fn prepare_before_focus(&self, text: &str, allow_pre_copy: bool) {
         if text.is_empty() {
-            return Ok(());
+            return;
         }
-
-        // Save original clipboard content if restoration is enabled
+        let text_to_paste = self.format_text_to_paste(text);
         let original_clipboard = if self.restore_clipboard {
-            match self.read_clipboard().await {
-                Ok(content) => {
-                    if content.is_some() {
-                        tracing::debug!("Saved clipboard content for restoration");
-                    } else {
-                        tracing::debug!("Clipboard was empty, nothing to restore");
-                    }
-                    content
-                }
+            match self
+                .restore_coordinator
+                .take_pending_or_read(|| self.read_clipboard())
+                .await
+            {
+                Ok(content) => content,
                 Err(e) => {
-                    tracing::warn!("Failed to read clipboard for restoration: {}", e);
+                    tracing::warn!("Failed to read clipboard during pre-focus prepare: {}", e);
                     None
                 }
             }
@@ -860,20 +1011,93 @@ impl TextOutput for PasteOutput {
             None
         };
 
-        // Prepare text with optional append
-        let text_to_paste = if let Some(ref append) = self.append_text {
-            format!("{}{}", text, append)
+        let copied_at = if allow_pre_copy {
+            match self.copy_to_clipboard(&text_to_paste).await {
+                Ok(()) => Some(Instant::now()),
+                Err(e) => {
+                    tracing::debug!("Pre-focus clipboard copy failed (will retry in output): {e}");
+                    None
+                }
+            }
         } else {
-            text.to_string()
+            None
         };
 
-        // Step 1: Copy to clipboard
-        self.copy_to_clipboard(&text_to_paste).await?;
+        *self.prepared.lock().await = Some(PreparedPaste {
+            text_to_paste,
+            original_clipboard,
+            copied_at,
+        });
+    }
 
-        // Pre-paste delay to ensure clipboard is set before pasting
-        // Default to 100ms if not configured (minimum needed for reliability)
-        let delay = effective_pre_paste_delay_ms(self.pre_type_delay_ms);
-        tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+    async fn cancel_prepared(&self) {
+        *self.prepared.lock().await = None;
+        self.restore_coordinator.cancel_pending();
+    }
+
+    async fn output(&self, text: &str) -> Result<(), OutputError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        // Prepare text with optional append
+        let text_to_paste = self.format_text_to_paste(text);
+
+        // Reuse clipboard state prepared concurrently with focus recall if it
+        // matches this exact payload.
+        let prepared = self
+            .prepared
+            .lock()
+            .await
+            .take()
+            .filter(|p| p.text_to_paste == text_to_paste);
+
+        let (original_clipboard, copied_at) = match prepared {
+            Some(p) => (p.original_clipboard, p.copied_at),
+            None => {
+                let orig = if self.restore_clipboard {
+                    match self
+                        .restore_coordinator
+                        .take_pending_or_read(|| self.read_clipboard())
+                        .await
+                    {
+                        Ok(content) => {
+                            if content.is_some() {
+                                tracing::debug!("Saved clipboard content for restoration");
+                            } else {
+                                tracing::debug!("Clipboard was empty, nothing to restore");
+                            }
+                            content
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to read clipboard for restoration: {}", e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                (orig, None)
+            }
+        };
+
+        // Step 1: Copy to clipboard (unless already copied during focus recall)
+        let copied_at = match copied_at {
+            Some(ts) => ts,
+            None => {
+                self.copy_to_clipboard(&text_to_paste).await?;
+                Instant::now()
+            }
+        };
+
+        // Pre-paste delay to ensure clipboard is set before pasting, deducting
+        // any settle time already elapsed while focus recall finished.
+        let target_delay =
+            Duration::from_millis(effective_pre_paste_delay_ms(self.pre_type_delay_ms) as u64);
+        let remaining = target_delay.saturating_sub(copied_at.elapsed());
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining).await;
+        }
 
         // Step 2: Simulate paste keystroke
         self.simulate_paste_keystroke().await?;
@@ -883,22 +1107,21 @@ impl TextOutput for PasteOutput {
             self.send_enter().await?;
         }
 
-        // Restore original clipboard content if we saved something
+        // Schedule non-blocking clipboard restoration in the background so
+        // callers return immediately after the paste keystroke lands.
         if let Some(content) = original_clipboard {
-            // Wait for paste to complete before restoring
-            tokio::time::sleep(std::time::Duration::from_millis(
-                self.restore_clipboard_delay_ms as u64,
-            ))
-            .await;
-
-            match self.restore_clipboard_content(&content).await {
-                Ok(()) => {
-                    tracing::debug!("Restored original clipboard content");
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to restore clipboard content: {}", e);
-                }
-            }
+            let delay = Duration::from_millis(self.restore_clipboard_delay_ms as u64);
+            self.restore_coordinator
+                .schedule_restore(content, delay, |saved| async move {
+                    match Self::restore_clipboard_content_static(&saved).await {
+                        Ok(()) => {
+                            tracing::debug!("Restored original clipboard content");
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to restore clipboard content: {}", e);
+                        }
+                    }
+                });
         }
 
         tracing::info!(

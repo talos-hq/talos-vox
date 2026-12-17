@@ -24,22 +24,49 @@ const FRAME_SAMPLES: usize = 320;
 /// Longest stretch before the nominal boundary searched for a quiet cut.
 const MAX_SEARCH_SECS: f32 = 1.5;
 
+/// Minimum speech duration before a trailing pause triggers an early chunk flush.
+const MIN_PAUSE_FLUSH_PHRASE_MS: usize = 500;
+
+/// Minimum speech frames required in the prefix before a trailing pause flush.
+const MIN_PAUSE_FLUSH_SPEECH_FRAMES: usize = 5;
+
+/// Minimum consecutive loud frames (60ms) to count as speech rather than a click.
+const MIN_PAUSE_FLUSH_RUN_FRAMES: usize = 3;
+
 /// Configuration for eager processing
 #[derive(Debug, Clone)]
 pub struct EagerConfig {
     /// Nominal duration of each chunk in seconds. Actual chunks end at the
     /// quietest point within the search window before this length.
     pub chunk_secs: f32,
-    /// Sample rate (assumed 16kHz for whisper)
+    /// Sample rate (assumed 16kHz for whisper/parakeet)
     pub sample_rate: u32,
+    /// Trailing-pause duration in milliseconds that triggers an early chunk
+    /// dispatch after speech (0 disables pause-triggered flushing).
+    pub pause_flush_ms: u32,
+    /// Configured upper-bound RMS energy threshold for speech detection.
+    pub speech_energy_threshold: f32,
 }
 
 impl EagerConfig {
+    /// Create config from full daemon configuration (works across all batch engines).
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let t = config.vad.threshold.clamp(0.0, 1.0);
+        Self {
+            chunk_secs: config.whisper.eager_chunk_secs,
+            sample_rate: 16000,
+            pause_flush_ms: config.whisper.eager_pause_flush_ms,
+            speech_energy_threshold: 0.001 * (100.0_f32).powf(t),
+        }
+    }
+
     /// Create config from whisper config settings
     pub fn from_whisper_config(config: &crate::config::WhisperConfig) -> Self {
         Self {
             chunk_secs: config.eager_chunk_secs,
             sample_rate: 16000, // Whisper expects 16kHz
+            pause_flush_ms: config.eager_pause_flush_ms,
+            speech_energy_threshold: 0.01,
         }
     }
 
@@ -96,6 +123,91 @@ fn quietest_cut(audio: &[f32], lo: usize, hi: usize) -> usize {
     let first = frames[best.0].0;
     let last = frames[best.0 + span - 1].0 + FRAME_SAMPLES;
     (first + last) / 2
+}
+
+/// Decide whether the uncommitted audio slice is ready to cut and dispatch
+/// as the next eager chunk. Returns the cut offset (in samples from the start
+/// of `uncommitted`) when ready, or `None` to keep accumulating.
+///
+/// Two triggers:
+/// 1. Nominal max chunk length reached (`uncommitted.len() >= chunk_samples`):
+///    cuts at the quietest 120 ms stretch inside the search window before
+///    `chunk_samples`.
+/// 2. Trailing pause flush (`pause_flush_ms > 0`): once at least 500 ms of
+///    audio precedes `pause_flush_ms` of trailing quiet, and that prefix
+///    actually contains speech (not just room noise or clicks), cuts at the
+///    midpoint of the trailing quiet stretch so transcription finishes in the
+///    background before the user even releases push-to-talk.
+pub fn next_chunk_cut(uncommitted: &[f32], config: &EagerConfig) -> Option<usize> {
+    let chunk = config.chunk_samples();
+    let search = config.search_samples();
+    if uncommitted.len() >= chunk {
+        return Some(quietest_cut(uncommitted, chunk - search, chunk));
+    }
+
+    if config.pause_flush_ms == 0 {
+        return None;
+    }
+
+    let sr = config.sample_rate as usize;
+    let pause_samples = (config.pause_flush_ms as usize * sr) / 1000;
+    let min_phrase_samples = (MIN_PAUSE_FLUSH_PHRASE_MS * sr) / 1000;
+    if pause_samples < FRAME_SAMPLES || uncommitted.len() < min_phrase_samples + pause_samples {
+        return None;
+    }
+
+    let frame_rms: Vec<f32> = frame_energies(uncommitted, 0, uncommitted.len())
+        .map(|(_, energy)| energy.sqrt())
+        .collect();
+    let pause_frames = pause_samples / FRAME_SAMPLES;
+    if frame_rms.len() <= pause_frames {
+        return None;
+    }
+
+    // Adaptive speech bar matching EnergyVad: lower for quiet mics down to
+    // 3x the slice's 10th-percentile floor, bounded below by 0.001 and above
+    // by the configured speech_energy_threshold.
+    let mut sorted = frame_rms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[((sorted.len() - 1) as f32 * 0.10) as usize];
+    let configured = config.speech_energy_threshold.max(0.001);
+    let bar = (floor * 3.0)
+        .max(configured / 10.0)
+        .max(0.001)
+        .min(configured);
+
+    let trailing_quiet = frame_rms.iter().rev().take_while(|&&rms| rms < bar).count();
+    if trailing_quiet < pause_frames {
+        return None;
+    }
+
+    // Confirm the prefix before the trailing quiet stretch actually contains
+    // sustained speech (not room noise or isolated keyboard clicks).
+    let prefix_end = frame_rms.len() - trailing_quiet;
+    let mut speech_frames = 0usize;
+    let mut run = 0usize;
+    for &rms in &frame_rms[..prefix_end] {
+        if rms >= bar {
+            run += 1;
+        } else {
+            if run >= MIN_PAUSE_FLUSH_RUN_FRAMES {
+                speech_frames += run;
+            }
+            run = 0;
+        }
+    }
+    if run >= MIN_PAUSE_FLUSH_RUN_FRAMES {
+        speech_frames += run;
+    }
+    if speech_frames < MIN_PAUSE_FLUSH_SPEECH_FRAMES {
+        return None;
+    }
+
+    let cut = uncommitted
+        .len()
+        .saturating_sub(pause_samples / 2)
+        .max(FRAME_SAMPLES);
+    Some(cut)
 }
 
 /// End positions of every complete chunk in `audio`. Chunk `k` covers
@@ -224,6 +336,8 @@ mod tests {
         EagerConfig {
             chunk_secs: 5.0,
             sample_rate: 16000,
+            pause_flush_ms: 0,
+            speech_energy_threshold: 0.01,
         }
     }
 
@@ -253,6 +367,8 @@ mod tests {
         let short = EagerConfig {
             chunk_secs: 2.0,
             sample_rate: 16000,
+            pause_flush_ms: 0,
+            speech_energy_threshold: 0.01,
         };
         assert_eq!(short.search_samples(), 16000); // half of 2s
     }

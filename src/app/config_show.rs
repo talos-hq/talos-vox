@@ -92,6 +92,14 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
     println!("  enabled = {}", config.audio.feedback.enabled);
     println!("  theme = {:?}", config.audio.feedback.theme);
     println!("  volume = {}", config.audio.feedback.volume);
+    println!(
+        "  wait_for_start_cue = {}",
+        config.audio.feedback.wait_for_start_cue
+    );
+    println!(
+        "  start_cue_tail_ms = {}",
+        config.audio.feedback.start_cue_tail_ms
+    );
 
     // Show current engine
     println!("\n[engine]");

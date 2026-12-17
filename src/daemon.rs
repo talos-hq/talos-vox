@@ -1609,10 +1609,17 @@ impl Daemon {
             }
         }
         if let Some(ref feedback) = self.audio_feedback {
-            if let Err(e) = feedback.play_start_and_wait() {
-                tracing::warn!("Start cue failed: {}", e);
+            if self.config.audio.feedback.wait_for_start_cue {
+                if let Err(e) = feedback.play_start_and_wait() {
+                    tracing::warn!("Start cue failed: {}", e);
+                }
+                let tail_ms = self.config.audio.feedback.start_cue_tail_ms;
+                if tail_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(tail_ms as u64)).await;
+                }
+            } else {
+                feedback.play(SoundEvent::RecordingStart);
             }
-            tokio::time::sleep(Duration::from_millis(75)).await;
         }
         tracing::info!("Start cue finished; opening microphone");
         match audio::create_capture(&self.config.audio) {
@@ -1953,84 +1960,8 @@ impl Daemon {
             self.start_transcription_task(state, audio_capture, model_override)
                 .await;
         } else if state.is_eager_recording() {
-            // Handle eager recording stop via external trigger - extract model_override first
-            let model_override = match &*state {
-                State::EagerRecording { model_override, .. } => model_override.clone(),
-                _ => None,
-            };
-
-            let duration = state.recording_duration().unwrap_or_default();
-            tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
-
-            let mut delivery = self.consume_delivery_overrides();
-            let should_focus = self.should_capture_focus_for(
-                &delivery.output_override,
-                delivery.profile_override.as_deref(),
-            );
-            let capture_opt = audio_capture.take();
-            let (stop_result, captured_focus) = tokio::join!(
-                async move {
-                    match capture_opt {
-                        Some(mut c) => Some(c.stop().await),
-                        None => None,
-                    }
-                },
-                async {
-                    if should_focus {
-                        self.capture_hovered_focus().await
-                    } else {
-                        None
-                    }
-                }
-            );
-            delivery.captured_focus = captured_focus;
-
-            // Add remaining samples
-            if let Some(Ok(final_samples)) = stop_result {
-                if let State::EagerRecording {
-                    accumulated_audio, ..
-                } = state
-                {
-                    accumulated_audio.extend(final_samples);
-                }
-            }
-            self.restore_recording_media();
-
-            self.play_feedback(SoundEvent::RecordingStop);
-
-            spawn_end_recording_notification(
-                "Recording Stopped",
-                "Transcribing...",
-                &self.config.output.notification,
-                self.config.engine,
-            );
-
-            let transcriber = match self
-                .get_transcriber_for_recording(model_override.as_deref())
-                .await
-            {
-                Ok(t) => t,
-                Err(()) => {
-                    *state = State::Idle;
-                    self.sync_idle_or_transcribing_state();
-                    return;
-                }
-            };
-
-            self.update_state("transcribing");
-
-            if let Some(text) = self
-                .finish_eager_recording(state, transcriber.clone())
-                .await
-            {
-                *state = State::Transcribing { audio: Vec::new() };
-                self.handle_transcription_result(state, Ok(Ok(text)), Some(transcriber), delivery)
-                    .await;
-            } else {
-                tracing::debug!("Eager recording produced empty result");
-                self.reset_to_idle(state).await;
-            }
-            *eager_transcriber = None;
+            self.start_eager_finalization_task(state, audio_capture, eager_transcriber)
+                .await;
         }
     }
 
@@ -3376,22 +3307,56 @@ impl Daemon {
         self.eager_chunk_tasks.push((chunk_index, task));
     }
 
-    /// Check for any ready chunks in accumulated audio and spawn transcription tasks
-    /// Returns the number of new chunks spawned
+    /// Resolve the transcriber to use for background eager chunk dispatch
+    /// across both Whisper (via `model_manager`) and preloaded non-Whisper
+    /// engines (Parakeet, Moonshine, etc.).
+    fn resolve_eager_transcriber(
+        &mut self,
+        model_override: Option<&str>,
+    ) -> Option<Arc<dyn Transcriber>> {
+        if self.config.engine == crate::config::TranscriptionEngine::Whisper {
+            if let Some(ref mut mm) = self.model_manager {
+                match mm.get_prepared_transcriber(model_override) {
+                    Ok(t) => {
+                        tracing::debug!("Created eager transcriber for chunk dispatch");
+                        return Some(t);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to create eager transcriber: {}", e);
+                    }
+                }
+            }
+            None
+        } else if let Some(ref preloaded) = self.transcriber_preloaded {
+            tracing::debug!("Using preloaded transcriber for eager chunk dispatch");
+            Some(preloaded.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Check for any ready chunks in uncommitted audio and spawn transcription tasks.
+    /// Returns the number of new chunks spawned.
     fn process_eager_chunks(
         &mut self,
         accumulated_audio: &[f32],
+        committed_samples: &mut usize,
         chunks_sent: &mut usize,
         tasks_in_flight: &mut usize,
         transcriber: &Arc<dyn Transcriber>,
     ) -> usize {
-        let eager_config = EagerConfig::from_whisper_config(&self.config.whisper);
-        let boundaries = eager::chunk_boundaries(accumulated_audio, &eager_config);
-
+        let eager_config = EagerConfig::from_config(&self.config);
         let mut spawned = 0;
-        while let Some((start, end)) = eager::chunk_range(&boundaries, *chunks_sent) {
-            let chunk_audio = accumulated_audio[start..end].to_vec();
+
+        while *committed_samples < accumulated_audio.len() {
+            let uncommitted = &accumulated_audio[*committed_samples..];
+            let Some(rel_cut) = eager::next_chunk_cut(uncommitted, &eager_config) else {
+                break;
+            };
+            let end = *committed_samples + rel_cut;
+            let chunk_audio = accumulated_audio[*committed_samples..end].to_vec();
             self.spawn_chunk_transcription(*chunks_sent, chunk_audio, transcriber.clone());
+            *committed_samples = end;
             *chunks_sent += 1;
             *tasks_in_flight += 1;
             spawned += 1;
@@ -3439,141 +3404,239 @@ impl Daemon {
         completed
     }
 
-    /// Wait for all remaining chunk tasks to complete
-    async fn wait_for_chunk_tasks(&mut self) -> Vec<ChunkResult> {
-        let mut results = Vec::new();
+    /// Stop an `EagerRecording`, capture focus immediately, and queue a
+    /// non-blocking finalization task into `pending_transcriptions` so the
+    /// daemon returns to `Idle` at once while already-decoded chunks combine
+    /// with any remaining spoken tail.
+    async fn start_eager_finalization_task(
+        &mut self,
+        state: &mut State,
+        audio_capture: &mut Option<Box<dyn AudioCapture>>,
+        eager_transcriber: &mut Option<Arc<dyn Transcriber>>,
+    ) -> bool {
+        let model_override = match &*state {
+            State::EagerRecording { model_override, .. } => model_override.clone(),
+            _ => return false,
+        };
 
-        for (chunk_index, task) in self.eager_chunk_tasks.drain(..) {
-            match task.await {
-                Ok(Ok(text)) => {
-                    tracing::debug!("Chunk {} completed (waited): {:?}", chunk_index, text);
-                    results.push(ChunkResult { text, chunk_index });
+        let duration = state.recording_duration().unwrap_or_default();
+        tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
+
+        // Tear down the OSD audio-frame emitter for this session.
+        self.stop_level_emitter();
+
+        let mut delivery = self.consume_delivery_overrides();
+        let should_focus = self.should_capture_focus_for(
+            &delivery.output_override,
+            delivery.profile_override.as_deref(),
+        );
+        let capture_opt = audio_capture.take();
+        let (stop_result, captured_focus) = tokio::join!(
+            async move {
+                match capture_opt {
+                    Some(mut c) => Some(c.stop().await),
+                    None => None,
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!("Chunk {} transcription failed: {}", chunk_index, e);
-                    results.push(ChunkResult {
-                        text: String::new(),
-                        chunk_index,
-                    });
-                }
-                Err(e) => {
-                    if e.is_cancelled() {
-                        tracing::debug!("Chunk {} task was cancelled", chunk_index);
-                    } else {
-                        tracing::warn!("Chunk {} task panicked: {}", chunk_index, e);
-                    }
-                    results.push(ChunkResult {
-                        text: String::new(),
-                        chunk_index,
-                    });
+            },
+            async {
+                if should_focus {
+                    self.capture_hovered_focus().await
+                } else {
+                    None
                 }
             }
-        }
+        );
+        delivery.captured_focus = captured_focus;
 
-        results
+        if let Some(Ok(final_samples)) = stop_result {
+            if let State::EagerRecording {
+                accumulated_audio, ..
+            } = state
+            {
+                accumulated_audio.extend(final_samples);
+            }
+        }
+        self.restore_recording_media();
+
+        self.play_feedback(SoundEvent::RecordingStop);
+
+        spawn_end_recording_notification(
+            "Recording Stopped",
+            "Transcribing...",
+            &self.config.output.notification,
+            self.config.engine,
+        );
+
+        let transcriber = match self
+            .get_transcriber_for_recording(model_override.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(()) => {
+                for (_, task) in self.eager_chunk_tasks.drain(..) {
+                    task.abort();
+                }
+                *eager_transcriber = None;
+                *state = State::Idle;
+                self.sync_idle_or_transcribing_state();
+                return false;
+            }
+        };
+        *eager_transcriber = None;
+
+        self.queue_eager_finalization(state, transcriber, delivery)
     }
 
-    /// Finish eager recording: wait for all chunks, transcribe tail, combine results
-    async fn finish_eager_recording(
+    /// Extract eager state + in-flight chunk tasks and enqueue a non-blocking
+    /// finalization task onto `pending_transcriptions`.
+    fn queue_eager_finalization(
         &mut self,
         state: &mut State,
         transcriber: Arc<dyn Transcriber>,
-    ) -> Option<String> {
-        // Extract state data
-        let (accumulated_audio, mut chunk_results) = match state {
+        delivery: DeliveryContext,
+    ) -> bool {
+        let prev = std::mem::replace(state, State::Idle);
+        let (accumulated_audio, committed_samples, chunks_sent, mut chunk_results) = match prev {
             State::EagerRecording {
                 accumulated_audio,
+                committed_samples,
+                chunks_sent,
                 chunk_results,
                 ..
-            } => (accumulated_audio.clone(), chunk_results.clone()),
-            _ => return None,
+            } => (
+                accumulated_audio,
+                committed_samples,
+                chunks_sent,
+                chunk_results,
+            ),
+            other => {
+                *state = other;
+                return false;
+            }
         };
 
+        let in_flight = std::mem::take(&mut self.eager_chunk_tasks);
+        let vad = self.vad.clone();
         let audio_duration = accumulated_audio.len() as f32 / 16000.0;
         tracing::info!(
-            "Finishing eager recording: {:.1}s of audio, {} chunks already transcribed",
+            "Finishing eager recording: {:.1}s of audio, {} chunk(s) completed, {} in flight, {:.2}s tail",
             audio_duration,
-            chunk_results.len()
+            chunk_results.len(),
+            in_flight.len(),
+            accumulated_audio.len().saturating_sub(committed_samples) as f32 / 16000.0,
         );
 
-        // Whole-recording VAD, the same gate the batch path applies. It runs
-        // alongside the in-flight chunks and the tail so it adds no wait.
-        let vad_task = self.vad.clone().map(|vad| {
-            let audio = accumulated_audio.clone();
-            tokio::task::spawn_blocking(move || vad.detect(&audio))
-        });
+        let task_transcriber = transcriber.clone();
+        let task = tokio::spawn(async move {
+            // Skip tiny accidental presses when no chunks were ever dispatched.
+            if chunks_sent == 0 && accumulated_audio.len() < 8_000 {
+                tracing::info!(
+                    "Discarding eager recording shorter than 500 ms ({:.2}s)",
+                    audio_duration
+                );
+                return Ok(String::new());
+            }
 
-        // Wait for any in-flight chunk tasks
-        let mut waited_results = self.wait_for_chunk_tasks().await;
-        chunk_results.append(&mut waited_results);
+            let tail_start = committed_samples.min(accumulated_audio.len());
+            let tail_slice = &accumulated_audio[tail_start..];
+            let min_tail_samples = if chunks_sent == 0 { 8_000 } else { 4_800 };
 
-        // Transcribe the tail (audio after last complete chunk). Chunk
-        // boundaries depend only on the audio before them, so recomputing
-        // them over the final audio reproduces the bounds of every chunk sent.
-        let eager_config = EagerConfig::from_whisper_config(&self.config.whisper);
-        let boundaries = eager::chunk_boundaries(&accumulated_audio, &eager_config);
-        let chunks_sent = chunk_results
-            .iter()
-            .map(|r| r.chunk_index)
-            .max()
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let tail_start = eager::tail_start(&boundaries, chunks_sent);
-
-        let tail_task = (accumulated_audio.len().saturating_sub(tail_start) >= 4800).then(|| {
-            let tail_audio = accumulated_audio[tail_start..].to_vec();
-            tracing::debug!(
-                "Transcribing tail audio: {:.1}s (from sample {})",
-                tail_audio.len() as f32 / 16000.0,
-                tail_start
-            );
-            let tail_transcriber = transcriber.clone();
-            tokio::task::spawn_blocking(move || tail_transcriber.transcribe(&tail_audio))
-        });
-
-        if let Some(task) = vad_task {
-            match task.await {
-                Ok(Ok(result)) if !result.has_speech => {
-                    if let Some(task) = tail_task {
-                        task.abort();
+            // VAD-gate the remaining tail so silent post-pause audio never
+            // triggers an unnecessary inference or Parakeet silence hallucination.
+            let tail_task = if tail_slice.len() >= min_tail_samples {
+                let tail_audio = tail_slice.to_vec();
+                let tail_vad = vad.clone();
+                let tail_transcriber = task_transcriber.clone();
+                Some(tokio::task::spawn_blocking(move || {
+                    if let Some(ref v) = tail_vad {
+                        match v.detect(&tail_audio) {
+                            Ok(result) if !result.has_speech => {
+                                tracing::debug!(
+                                    "Eager tail ({:.2}s) has no speech, skipping transcription",
+                                    tail_audio.len() as f32 / 16000.0
+                                );
+                                return Ok(String::new());
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    "VAD failed on eager tail, proceeding anyway: {}",
+                                    e
+                                );
+                            }
+                        }
                     }
-                    self.report_no_speech(&result).await;
-                    self.publish_empty_outcome();
-                    return None;
+                    tracing::debug!(
+                        "Transcribing eager tail audio: {:.2}s (from sample {})",
+                        tail_audio.len() as f32 / 16000.0,
+                        tail_start
+                    );
+                    tail_transcriber.transcribe(&tail_audio)
+                }))
+            } else {
+                None
+            };
+
+            // Collect any still-in-flight background chunks.
+            for (chunk_index, handle) in in_flight {
+                match handle.await {
+                    Ok(Ok(text)) => {
+                        tracing::debug!("Chunk {} completed (waited): {:?}", chunk_index, text);
+                        chunk_results.push(ChunkResult { text, chunk_index });
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("Chunk {} transcription failed: {}", chunk_index, e);
+                        chunk_results.push(ChunkResult {
+                            text: String::new(),
+                            chunk_index,
+                        });
+                    }
+                    Err(e) => {
+                        if e.is_cancelled() {
+                            tracing::debug!("Chunk {} task was cancelled", chunk_index);
+                        } else {
+                            tracing::warn!("Chunk {} task panicked: {}", chunk_index, e);
+                        }
+                        chunk_results.push(ChunkResult {
+                            text: String::new(),
+                            chunk_index,
+                        });
+                    }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::warn!("VAD failed, proceeding anyway: {}", e),
-                Err(e) => tracing::warn!("VAD task failed, proceeding anyway: {}", e),
             }
-        }
 
-        if let Some(task) = tail_task {
-            match task.await {
-                Ok(Ok(text)) => {
-                    tracing::debug!("Tail transcription: {:?}", text);
-                    chunk_results.push(ChunkResult {
-                        text,
-                        chunk_index: chunks_sent,
-                    });
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!("Tail transcription failed: {}", e);
-                }
-                Err(e) => {
-                    tracing::warn!("Tail transcription task panicked: {}", e);
+            if let Some(tail_handle) = tail_task {
+                match tail_handle.await {
+                    Ok(Ok(text)) => {
+                        if !text.is_empty() {
+                            tracing::debug!("Tail transcription: {:?}", text);
+                            chunk_results.push(ChunkResult {
+                                text,
+                                chunk_index: chunks_sent,
+                            });
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("Tail transcription failed: {}", e);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Tail transcription task panicked: {}", e);
+                    }
                 }
             }
-        }
 
-        // Combine all chunk results
-        let combined = eager::combine_chunk_results(chunk_results);
-        tracing::info!("Combined eager transcription: {:?}", combined);
+            let combined = eager::combine_chunk_results(chunk_results);
+            tracing::info!("Combined eager transcription: {:?}", combined);
+            Ok(combined)
+        });
 
-        if combined.is_empty() {
-            None
-        } else {
-            Some(combined)
-        }
+        self.pending_transcriptions.push_back(PendingTranscription {
+            task,
+            transcriber,
+            delivery,
+        });
+        self.sync_idle_or_transcribing_state();
+        true
     }
 
     /// Start transcription task (non-blocking, queues into `pending_transcriptions`)
@@ -4551,6 +4614,7 @@ impl Daemon {
                                                     started_at: std::time::Instant::now(),
                                                     model_override: model_override.clone(),
                                                     accumulated_audio: Vec::new(),
+                                                    committed_samples: 0,
                                                     chunks_sent: 0,
                                                     chunk_results: Vec::new(),
                                                     tasks_in_flight: 0,
@@ -4603,72 +4667,11 @@ impl Daemon {
                                     model_override,
                                 ).await;
                             } else if state.is_eager_recording() {
-                                // Handle eager recording stop - extract model_override first
-                                let model_override = match &state {
-                                    State::EagerRecording { model_override, .. } => model_override.clone(),
-                                    _ => None,
-                                };
-
-                                let duration = state.recording_duration().unwrap_or_default();
-                                tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
-
-                                let mut delivery = self.consume_delivery_overrides();
-                                let should_focus = self.should_capture_focus_for(
-                                    &delivery.output_override,
-                                    delivery.profile_override.as_deref(),
-                                );
-                                let capture_opt = audio_capture.take();
-                                let (stop_result, captured_focus) = tokio::join!(
-                                    async move {
-                                        match capture_opt {
-                                            Some(mut c) => Some(c.stop().await),
-                                            None => None,
-                                        }
-                                    },
-                                    async {
-                                        if should_focus {
-                                            self.capture_hovered_focus().await
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                );
-                                delivery.captured_focus = captured_focus;
-
-                                if let Some(Ok(final_samples)) = stop_result {
-                                    // Add final samples to accumulated audio
-                                    if let State::EagerRecording { accumulated_audio, .. } = &mut state {
-                                        accumulated_audio.extend(final_samples);
-                                    }
-                                }
-                                self.restore_recording_media();
-
-                                self.play_feedback(SoundEvent::RecordingStop);
-
-                                spawn_end_recording_notification("Recording Stopped", "Transcribing...", &self.config.output.notification, self.config.engine);
-
-                                let transcriber = match self.get_transcriber_for_recording(
-                                    model_override.as_deref(),
-                                ).await {
-                                    Ok(t) => t,
-                                    Err(()) => {
-                                        state = State::Idle;
-                                        self.sync_idle_or_transcribing_state();
-                                        continue;
-                                    }
-                                };
-
-                                self.update_state("transcribing");
-
-                                if let Some(text) = self.finish_eager_recording(&mut state, transcriber.clone()).await {
-                                    // Move to outputting state and handle via transcription result flow
-                                    state = State::Transcribing { audio: Vec::new() };
-                                    self.handle_transcription_result(&mut state, Ok(Ok(text)), Some(transcriber), delivery).await;
-                                } else {
-                                    tracing::debug!("Eager recording produced empty result");
-                                    self.reset_to_idle(&mut state).await;
-                                }
-                                eager_transcriber = None;
+                                self.start_eager_finalization_task(
+                                    &mut state,
+                                    &mut audio_capture,
+                                    &mut eager_transcriber,
+                                ).await;
                             }
                         }
 
@@ -4720,6 +4723,7 @@ impl Daemon {
                                                     started_at: std::time::Instant::now(),
                                                     model_override: model_override.clone(),
                                                     accumulated_audio: Vec::new(),
+                                                    committed_samples: 0,
                                                     chunks_sent: 0,
                                                     chunk_results: Vec::new(),
                                                     tasks_in_flight: 0,
@@ -4762,70 +4766,11 @@ impl Daemon {
                                     model_override,
                                 ).await;
                             } else if state.is_eager_recording() {
-                                // Handle eager recording stop in toggle mode - extract model_override first
-                                let model_override = match &state {
-                                    State::EagerRecording { model_override, .. } => model_override.clone(),
-                                    _ => None,
-                                };
-
-                                let duration = state.recording_duration().unwrap_or_default();
-                                tracing::info!("Eager recording stopped ({:.1}s)", duration.as_secs_f32());
-
-                                let mut delivery = self.consume_delivery_overrides();
-                                let should_focus = self.should_capture_focus_for(
-                                    &delivery.output_override,
-                                    delivery.profile_override.as_deref(),
-                                );
-                                let capture_opt = audio_capture.take();
-                                let (stop_result, captured_focus) = tokio::join!(
-                                    async move {
-                                        match capture_opt {
-                                            Some(mut c) => Some(c.stop().await),
-                                            None => None,
-                                        }
-                                    },
-                                    async {
-                                        if should_focus {
-                                            self.capture_hovered_focus().await
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                );
-                                delivery.captured_focus = captured_focus;
-
-                                if let Some(Ok(final_samples)) = stop_result {
-                                    if let State::EagerRecording { accumulated_audio, .. } = &mut state {
-                                        accumulated_audio.extend(final_samples);
-                                    }
-                                }
-                                self.restore_recording_media();
-
-                                self.play_feedback(SoundEvent::RecordingStop);
-
-                                spawn_end_recording_notification("Recording Stopped", "Transcribing...", &self.config.output.notification, self.config.engine);
-
-                                let transcriber = match self.get_transcriber_for_recording(
-                                    model_override.as_deref(),
-                                ).await {
-                                    Ok(t) => t,
-                                    Err(()) => {
-                                        state = State::Idle;
-                                        self.sync_idle_or_transcribing_state();
-                                        continue;
-                                    }
-                                };
-
-                                self.update_state("transcribing");
-
-                                if let Some(text) = self.finish_eager_recording(&mut state, transcriber.clone()).await {
-                                    state = State::Transcribing { audio: Vec::new() };
-                                    self.handle_transcription_result(&mut state, Ok(Ok(text)), Some(transcriber), delivery).await;
-                                } else {
-                                    tracing::debug!("Eager recording produced empty result");
-                                    self.reset_to_idle(&mut state).await;
-                                }
-                                eager_transcriber = None;
+                                self.start_eager_finalization_task(
+                                    &mut state,
+                                    &mut audio_capture,
+                                    &mut eager_transcriber,
+                                ).await;
                             }
                         }
 
@@ -4948,28 +4893,14 @@ impl Daemon {
                         } else {
                             eager_transcriber = self.transcriber_preloaded.clone();
                         }
-                        if !separate_override
-                            && eager_transcriber.is_none()
-                            && self.config.engine
-                                == crate::config::TranscriptionEngine::Whisper
-                        {
-                            // Whisper engine: get from model manager
-                            if let Some(ref mut mm) = self.model_manager {
-                                match mm.get_prepared_transcriber(model_override) {
-                                    Ok(t) => {
-                                        tracing::debug!("Created eager transcriber for chunk dispatch");
-                                        eager_transcriber = Some(t);
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!("Failed to create eager transcriber: {}", e);
-                                    }
-                                }
-                            }
+                        if !separate_override && eager_transcriber.is_none() {
+                            eager_transcriber = self.resolve_eager_transcriber(model_override);
                         }
                     }
 
                     if let State::EagerRecording {
                         accumulated_audio,
+                        committed_samples,
                         chunks_sent,
                         chunk_results,
                         tasks_in_flight,
@@ -4987,6 +4918,7 @@ impl Daemon {
                             let transcriber = transcriber.clone();
                             self.process_eager_chunks(
                                 accumulated_audio,
+                                committed_samples,
                                 chunks_sent,
                                 tasks_in_flight,
                                 &transcriber,
@@ -5072,43 +5004,11 @@ impl Daemon {
                         };
 
                         if state.is_eager_recording() {
-                            if let Some(mut capture) = audio_capture.take() {
-                                if let Ok(final_samples) = capture.stop().await {
-                                    if let State::EagerRecording { accumulated_audio, .. } = &mut state {
-                                        accumulated_audio.extend(final_samples);
-                                    }
-                                }
-                            }
-                            self.restore_recording_media();
-
-                            let transcriber = match self.get_transcriber_for_recording(
-                                model_override.as_deref(),
-                            ).await {
-                                Ok(transcriber) => transcriber,
-                                Err(()) => {
-                                    self.reset_to_idle(&mut state).await;
-                                    continue;
-                                }
-                            };
-
-                            self.update_state("transcribing");
-
-                            let mut delivery = self.consume_delivery_overrides();
-                            if self.should_capture_focus_for(
-                                &delivery.output_override,
-                                delivery.profile_override.as_deref(),
-                            ) {
-                                delivery.captured_focus = self.capture_hovered_focus().await;
-                            }
-
-                            if let Some(text) = self.finish_eager_recording(&mut state, transcriber.clone()).await {
-                                state = State::Transcribing { audio: Vec::new() };
-                                self.handle_transcription_result(&mut state, Ok(Ok(text)), Some(transcriber), delivery).await;
-                            } else {
-                                tracing::debug!("Eager recording timeout produced empty result");
-                                self.reset_to_idle(&mut state).await;
-                            }
-                            eager_transcriber = None;
+                            self.start_eager_finalization_task(
+                                &mut state,
+                                &mut audio_capture,
+                                &mut eager_transcriber,
+                            ).await;
                         } else {
                             for (_, task) in self.eager_chunk_tasks.drain(..) {
                                 task.abort();
@@ -5190,6 +5090,7 @@ impl Daemon {
                                             started_at: std::time::Instant::now(),
                                             model_override,
                                             accumulated_audio: Vec::new(),
+                                            committed_samples: 0,
                                             chunks_sent: 0,
                                             chunk_results: Vec::new(),
                                             tasks_in_flight: 0,
@@ -5754,6 +5655,7 @@ mod tests {
                 started_at: now,
                 model_override: None,
                 accumulated_audio: Vec::new(),
+                committed_samples: 0,
                 chunks_sent: 0,
                 chunk_results: Vec::new(),
                 tasks_in_flight: 0,
@@ -5883,6 +5785,98 @@ mod tests {
         assert_eq!(ready.transcribe(&[]).unwrap(), "loaded");
         assert!(daemon.override_load_task.is_none());
         assert!(matches!(&daemon.override_cache, Some((name, _)) if name == "base.en"));
+    }
+
+    #[tokio::test]
+    async fn eager_recording_uses_preloaded_parakeet_and_skips_silent_tail() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTranscriber {
+            calls: Arc<AtomicUsize>,
+        }
+        impl Transcriber for CountingTranscriber {
+            fn transcribe(&self, _samples: &[f32]) -> TranscriptionResult {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("chunk-{n}"))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transcriber: Arc<dyn Transcriber> = Arc::new(CountingTranscriber {
+            calls: calls.clone(),
+        });
+        let mut daemon = parakeet_daemon(false);
+        daemon.config.whisper.eager_processing = true;
+        daemon.config.whisper.eager_chunk_secs = 3.0;
+        daemon.config.whisper.eager_pause_flush_ms = 300;
+        daemon.config.vad.enabled = true;
+        daemon.vad = Some(Arc::new(crate::vad::EnergyVad::new(&daemon.config.vad)));
+        daemon.transcriber_preloaded = Some(transcriber.clone());
+
+        // Preloaded Parakeet must resolve as an eager transcriber.
+        let resolved = daemon
+            .resolve_eager_transcriber(None)
+            .expect("preloaded Parakeet must be returned for eager chunking");
+        assert!(Arc::ptr_eq(&resolved, &transcriber));
+
+        // 800ms of speech + 350ms of trailing silence should trigger an eager
+        // pause-flush chunk while recording is still active.
+        let mut audio: Vec<f32> = (0..12_800)
+            .map(|i| 0.25 * (i as f32 * 0.08).sin())
+            .collect();
+        audio.extend(vec![0.0f32; 5_600]);
+
+        let mut committed = 0usize;
+        let mut chunks_sent = 0usize;
+        let mut tasks_in_flight = 0usize;
+        let spawned = daemon.process_eager_chunks(
+            &audio,
+            &mut committed,
+            &mut chunks_sent,
+            &mut tasks_in_flight,
+            &resolved,
+        );
+        assert_eq!(spawned, 1);
+        assert_eq!(chunks_sent, 1);
+        assert!(committed >= 12_800 && committed < audio.len());
+
+        // Append another 400ms of pure silence before release: finalization
+        // must queue onto pending_transcriptions, return to Idle immediately,
+        // skip transcribing the silent tail, and yield only chunk-0.
+        audio.extend(vec![0.0f32; 6_400]);
+        let mut state = State::EagerRecording {
+            started_at: Instant::now(),
+            model_override: None,
+            accumulated_audio: audio,
+            committed_samples: committed,
+            chunks_sent,
+            chunk_results: Vec::new(),
+            tasks_in_flight,
+        };
+        let queued = daemon.queue_eager_finalization(
+            &mut state,
+            resolved,
+            DeliveryContext {
+                output_override: None,
+                profile_override: None,
+                auto_submit_override: None,
+                shift_enter_override: None,
+                smart_auto_submit_cli: None,
+                captured_focus: None,
+            },
+        );
+        assert!(queued);
+        assert!(state.is_idle(), "finalization must be non-blocking");
+        assert_eq!(daemon.pending_transcriptions.len(), 1);
+
+        let pending = daemon.pending_transcriptions.pop_front().unwrap();
+        let combined = pending.task.await.unwrap().unwrap();
+        assert_eq!(combined, "chunk-0");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "silent tail must not invoke transcriber a second time"
+        );
     }
 
     /// #643: the panic-recovery arm in handle_transcription_result must fire

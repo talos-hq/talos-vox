@@ -992,6 +992,24 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Cue volume",
         "Playback volume for the sound cues, 0.0 to 1.0.",
     ),
+    spec(
+        "audio.feedback.wait_for_start_cue",
+        "audio.feedback",
+        "wait_for_start_cue",
+        KeyType::Bool,
+        "Advanced",
+        "Wait for start cue",
+        "Wait for the start sound cue to finish before opening the microphone.",
+    ),
+    spec(
+        "audio.feedback.start_cue_tail_ms",
+        "audio.feedback",
+        "start_cue_tail_ms",
+        KeyType::Int { min: 0, max: 500 },
+        "Advanced",
+        "Start cue tail (ms)",
+        "Extra milliseconds to wait after the start cue finishes before opening the microphone.",
+    ),
     // -- Output -------------------------------------------------------------
     spec(
         "output.mode",
@@ -1841,6 +1859,15 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Nominal seconds per chunk when eager_processing is on; cuts land on the nearest pause.",
     ),
     spec(
+        "whisper.eager_pause_flush_ms",
+        "whisper",
+        "eager_pause_flush_ms",
+        KeyType::Int { min: 0, max: 5000 },
+        "Advanced",
+        "Eager pause flush (ms)",
+        "Trailing silence in ms after speech that dispatches an eager chunk early (0 disables).",
+    ),
+    spec(
         "whisper.streaming",
         "whisper",
         "streaming",
@@ -2642,6 +2669,8 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "audio.feedback.enabled" => json!(cfg.audio.feedback.enabled),
         "audio.feedback.theme" => json!(cfg.audio.feedback.theme),
         "audio.feedback.volume" => f32_json(cfg.audio.feedback.volume),
+        "audio.feedback.wait_for_start_cue" => json!(cfg.audio.feedback.wait_for_start_cue),
+        "audio.feedback.start_cue_tail_ms" => json!(cfg.audio.feedback.start_cue_tail_ms),
 
         "output.mode" => serde_json::to_value(cfg.output.mode.clone()).ok()?,
         "output.fallback_to_clipboard" => json!(cfg.output.fallback_to_clipboard),
@@ -2766,6 +2795,7 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "vad.min_speech_duration_ms" => json!(cfg.vad.min_speech_duration_ms),
         "vad.model" => opt_str(cfg.vad.model.as_ref()),
         "whisper.eager_chunk_secs" => json!(cfg.whisper.eager_chunk_secs),
+        "whisper.eager_pause_flush_ms" => json!(cfg.whisper.eager_pause_flush_ms),
         "whisper.streaming" => json!(cfg.whisper.streaming),
         "whisper.remote_timeout_secs" => json!(cfg.whisper.remote_timeout_secs),
         "whisper.remote_send_auto_language" => json!(cfg.whisper.remote_send_auto_language),
