@@ -156,12 +156,8 @@ pub fn next_chunk_cut(uncommitted: &[f32], config: &EagerConfig) -> Option<usize
         return None;
     }
 
-    let frame_rms: Vec<f32> = uncommitted
-        .chunks_exact(FRAME_SAMPLES)
-        .map(|frame| {
-            let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
-            (sum_sq / FRAME_SAMPLES as f32).sqrt()
-        })
+    let frame_rms: Vec<f32> = frame_energies(uncommitted, 0, uncommitted.len())
+        .map(|(_, energy)| energy.sqrt())
         .collect();
     let pause_frames = pause_samples / FRAME_SAMPLES;
     if frame_rms.len() <= pause_frames {
