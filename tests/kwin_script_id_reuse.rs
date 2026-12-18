@@ -6,7 +6,9 @@
 //! The fake KWin below follows KWin's own `scripting.cpp`: `loadScript`
 //! numbers a script `scripts.size()`, unloading drops it from that list,
 //! registering a D-Bus object on a path that is already taken quietly fails,
-//! and a script whose file reads back empty deletes itself when run.
+//! and a script whose file reads back empty deletes itself when run. One
+//! simplification: unloading takes effect at once, where KWin's
+//! `deleteLater` lets the script hold its id and path a moment longer.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader};

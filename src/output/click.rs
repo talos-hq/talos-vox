@@ -673,6 +673,12 @@ const MAX_KWIN_FILLERS: usize = 16;
 /// `FileError: Could not open /dev/null`). So the ids already in use are read
 /// first, and a load that lands on one is kept as a never-run filler while
 /// ours is loaded again, until it gets an id of its own.
+///
+/// Two narrow races remain, since KWin's script objects carry no plugin
+/// name to check: a client loading between our snapshot and our load can
+/// take the id we then treat as free, and a global `/Scripting.start()`
+/// while ours is loaded would also run the fillers (a repeat activation,
+/// or a bridge reply for an already-retired token, which is ignored).
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub async fn load_and_start_kwin_script(
