@@ -172,6 +172,12 @@ translate = false
 # ends at the quietest point in the last 1.5s before this length, so cuts fall
 # between words and chunks never overlap.
 # eager_chunk_secs = 5.0
+#
+# Transcribe the whole recording in one pass, instead of combining chunks,
+# while that is expected to take at most this many ms (default: 250).
+# One pass is the most accurate; chunks only start once a recording is too
+# long for it. 0 always combines chunks.
+# eager_full_pass_budget_ms = 250
 
 # --- Remote backend settings (used when backend = "remote") ---
 #

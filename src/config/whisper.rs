@@ -109,8 +109,18 @@ pub struct WhisperConfig {
 
     /// Trailing-pause duration (ms) after >= 500 ms of speech that triggers an
     /// early eager chunk dispatch while recording continues (0 disables).
+    /// Off by default: cutting at short pauses splits sentences, and each cut
+    /// is a place the engine can mis-hear a word.
     #[serde(default = "default_eager_pause_flush_ms")]
     pub eager_pause_flush_ms: u32,
+
+    /// Final-decode latency budget in ms. When decoding the whole recording
+    /// in one pass is expected to finish within this, the final text comes
+    /// from that single pass (the most accurate result) and eager chunks are
+    /// only decoded once a recording grows past what fits. 0 always combines
+    /// eager chunks.
+    #[serde(default = "default_eager_full_pass_budget_ms")]
+    pub eager_full_pass_budget_ms: u32,
 
     /// No longer used: eager chunks are cut at the quietest point near the
     /// chunk length and never overlap. Kept so existing configs still parse.
@@ -292,6 +302,7 @@ impl Default for WhisperConfig {
             eager_processing: false,
             eager_chunk_secs: default_eager_chunk_secs(),
             eager_pause_flush_ms: default_eager_pause_flush_ms(),
+            eager_full_pass_budget_ms: default_eager_full_pass_budget_ms(),
             eager_overlap_secs: default_eager_overlap_secs(),
             streaming: false,
             streaming_interval_secs: default_streaming_interval_secs(),
@@ -340,7 +351,11 @@ fn default_eager_chunk_secs() -> f32 {
 }
 
 fn default_eager_pause_flush_ms() -> u32 {
-    300
+    0
+}
+
+fn default_eager_full_pass_budget_ms() -> u32 {
+    250
 }
 
 fn default_eager_overlap_secs() -> f32 {

@@ -1535,12 +1535,15 @@ Eager processing is most valuable when:
 
 With eager processing enabled:
 
-1. Audio accumulates as you record
-2. Every `eager_chunk_secs` (default: 5 seconds), a chunk is extracted and sent for transcription
-3. Each chunk ends at the quietest point in the last 1.5 seconds before that length, so the cut lands in a pause between words. Chunks never overlap
-4. A chunk with no speech is skipped, and a recording with no speech produces no output, when voice activity detection is enabled
-5. When you stop recording, the remaining audio is transcribed and all chunk results are joined in order
-6. The final text is output
+1. Audio accumulates as you record, and voxtype keeps track of how fast the engine decodes
+2. While the whole recording could still be transcribed in one pass within `eager_full_pass_budget_ms` (default: 250 ms), nothing else happens: when you stop, it is transcribed in one pass, the most accurate result
+3. Once the recording is longer than that, every `eager_chunk_secs` (default: 5 seconds) a chunk is extracted and sent for transcription
+4. Each chunk ends at the quietest point in the last 1.5 seconds before that length, so the cut lands in a pause between words. Chunks never overlap
+5. A chunk with no speech is skipped, and a recording with no speech produces no output, when voice activity detection is enabled
+6. When you stop recording, the remaining audio is transcribed and all chunk results are joined in order
+7. The final text is output
+
+Chunks are transcribed without the words around them, so they cost accuracy: on LibriSpeech with Parakeet TDT 0.6B v2, one pass scored 2.8% word error rate, 5 second chunks 5.3% and 3 second chunks 9.6%. With a GPU one pass of a 30 second recording takes under 0.2 seconds, so in practice everything stays in one pass.
 
 ### Configuration
 

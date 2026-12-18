@@ -29,6 +29,7 @@ fn next_chunk_cut_flushes_on_trailing_pause_and_ignores_pure_silence() {
         sample_rate: 16_000,
         pause_flush_ms: 300,
         speech_energy_threshold: 0.002,
+        full_pass_budget_ms: 0,
     };
 
     // Pure silence must never flush.
@@ -265,7 +266,10 @@ fn audio_feedback_start_cue_and_eager_pause_flush_config_round_trip() {
     let defaults = Config::default();
     assert!(defaults.audio.feedback.wait_for_start_cue);
     assert_eq!(defaults.audio.feedback.start_cue_tail_ms, 75);
-    assert_eq!(defaults.whisper.eager_pause_flush_ms, 300);
+    // #54: pause flushing is off by default (short pauses split sentences),
+    // and the final text comes from one pass when that fits in 250 ms.
+    assert_eq!(defaults.whisper.eager_pause_flush_ms, 0);
+    assert_eq!(defaults.whisper.eager_full_pass_budget_ms, 250);
 
     let cfg: Config = toml::from_str(
         r#"
@@ -279,17 +283,20 @@ fn audio_feedback_start_cue_and_eager_pause_flush_config_round_trip() {
         eager_processing = true
         eager_chunk_secs = 3.0
         eager_pause_flush_ms = 250
+        eager_full_pass_budget_ms = 400
         "#,
     )
     .unwrap();
     assert!(!cfg.audio.feedback.wait_for_start_cue);
     assert_eq!(cfg.audio.feedback.start_cue_tail_ms, 15);
     assert_eq!(cfg.whisper.eager_pause_flush_ms, 250);
+    assert_eq!(cfg.whisper.eager_full_pass_budget_ms, 400);
 
     for key in [
         "audio.feedback.wait_for_start_cue",
         "audio.feedback.start_cue_tail_ms",
         "whisper.eager_pause_flush_ms",
+        "whisper.eager_full_pass_budget_ms",
     ] {
         assert!(
             voxtype::config::schema::find_key(key).is_some(),
