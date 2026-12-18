@@ -612,28 +612,128 @@ async fn activate_kwin() -> Result<(), KwinError> {
     std::fs::write(&path, KWIN_ACTIVATE_SCRIPT)
         .map_err(|e| KwinError::Failed(format!("write {}: {e}", path.display())))?;
 
-    let result = run_kwin_script(&conn, &path, &plugin).await;
+    let result = load_and_start_kwin_script(&conn, &path, &plugin).await;
+    if let Ok(loaded) = &result {
+        unload_kwin_script(&conn, loaded).await;
+    }
     let _ = std::fs::remove_file(&path);
-    result.map_err(KwinError::Failed)
+    result.map(|_| ()).map_err(KwinError::Failed)
 }
 
 #[cfg(target_os = "linux")]
-async fn run_kwin_script(
+async fn kwin_scripting(conn: &zbus::Connection) -> Result<zbus::Proxy<'static>, String> {
+    zbus::Proxy::new(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A script [`load_and_start_kwin_script`] left loaded in KWin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedKwinScript {
+    /// Plugin name our script is loaded under.
+    pub plugin: String,
+    /// Never-run placeholder loads that took ids KWin was reusing.
+    pub fillers: Vec<String>,
+}
+
+impl LoadedKwinScript {
+    /// Every plugin name to unload once the script is done.
+    pub fn plugins(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.plugin.as_str()).chain(self.fillers.iter().map(String::as_str))
+    }
+}
+
+/// The `/Scripting/Script<N>` object names in KWin's `/Scripting`
+/// introspection XML.
+pub fn kwin_script_nodes(introspection_xml: &str) -> Vec<String> {
+    introspection_xml
+        .split("<node name=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|name| {
+            name.strip_prefix("Script")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Most placeholder loads to spend getting past ids KWin is reusing.
+const MAX_KWIN_FILLERS: usize = 16;
+
+/// Load the script at `path` into KWin and run it, returning what to unload
+/// (`unloadScript` on every [`LoadedKwinScript::plugins`]) once done.
+///
+/// KWin numbers a new script by how many scripts it holds
+/// (`scripting.cpp`: `id = scripts.size()`), so once a script unloads while a
+/// later one is still loaded, the next id is that later script's. KWin then
+/// quietly fails to register ours at `/Scripting/Script<id>`, and calling
+/// `run` there starts the other client's script instead (on Plasma 6.7 one
+/// desktop helper's is loaded from `/dev/null`, so the call failed with
+/// `FileError: Could not open /dev/null`). So the ids already in use are read
+/// first, and a load that lands on one is kept as a never-run filler while
+/// ours is loaded again, until it gets an id of its own.
+///
+/// Two narrow races remain, since KWin's script objects carry no plugin
+/// name to check: a client loading between our snapshot and our load can
+/// take the id we then treat as free, and a global `/Scripting.start()`
+/// while ours is loaded would also run the fillers (a repeat activation,
+/// or a bridge reply for an already-retired token, which is ignored).
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub async fn load_and_start_kwin_script(
     conn: &zbus::Connection,
     path: &std::path::Path,
     plugin: &str,
-) -> Result<(), String> {
-    let scripting = zbus::Proxy::new(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
-        .await
-        .map_err(|e| e.to_string())?;
-    let id: i32 = scripting
-        .call("loadScript", &(path.to_string_lossy().as_ref(), plugin))
-        .await
-        .map_err(|e| format!("loadScript: {e}"))?;
-    if id < 0 {
-        return Err(format!("loadScript returned {id}"));
-    }
-    let script_path = format!("/Scripting/Script{id}");
+) -> Result<LoadedKwinScript, String> {
+    let taken = match kwin_taken_script_nodes(conn).await {
+        Ok(taken) => taken,
+        Err(e) => {
+            tracing::debug!("Could not list KWin scripts ({e}); assuming no id reuse");
+            Vec::new()
+        }
+    };
+    let scripting = kwin_scripting(conn).await?;
+    let path_arg = path.to_string_lossy();
+    let mut loaded = LoadedKwinScript {
+        plugin: plugin.to_string(),
+        fillers: Vec::new(),
+    };
+    let node = loop {
+        let id: i32 = match scripting
+            .call("loadScript", &(path_arg.as_ref(), loaded.plugin.as_str()))
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                unload_kwin_fillers(&scripting, &loaded.fillers).await;
+                return Err(format!("loadScript: {e}"));
+            }
+        };
+        if id < 0 {
+            unload_kwin_fillers(&scripting, &loaded.fillers).await;
+            return Err(format!("loadScript returned {id}"));
+        }
+        let node = format!("Script{id}");
+        if !taken.contains(&node) {
+            break node;
+        }
+        if loaded.fillers.len() >= MAX_KWIN_FILLERS {
+            loaded.fillers.push(loaded.plugin.clone());
+            unload_kwin_fillers(&scripting, &loaded.fillers).await;
+            return Err(format!(
+                "KWin kept reusing live script ids (last {id}); not running another client's script"
+            ));
+        }
+        tracing::debug!("KWin reused live script id {id}; loading again");
+        let filler = std::mem::replace(
+            &mut loaded.plugin,
+            format!("{plugin}-{}", loaded.fillers.len() + 1),
+        );
+        loaded.fillers.push(filler);
+    };
+
+    let script_path = format!("/Scripting/{node}");
     let run = async {
         let script = zbus::Proxy::new(
             conn,
@@ -649,8 +749,46 @@ async fn run_kwin_script(
             .map_err(|e| format!("run: {e}"))
     }
     .await;
-    let _: Result<bool, _> = scripting.call("unloadScript", &(plugin,)).await;
-    run
+    match run {
+        Ok(()) => Ok(loaded),
+        Err(e) => {
+            for p in loaded.plugins() {
+                let _: Result<bool, _> = scripting.call("unloadScript", &(p,)).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn kwin_taken_script_nodes(conn: &zbus::Connection) -> Result<Vec<String>, String> {
+    let introspect = zbus::fdo::IntrospectableProxy::builder(conn)
+        .destination("org.kde.KWin")
+        .map_err(|e| e.to_string())?
+        .path("/Scripting")
+        .map_err(|e| e.to_string())?
+        .build()
+        .await
+        .map_err(|e| e.to_string())?;
+    let xml = introspect.introspect().await.map_err(|e| e.to_string())?;
+    Ok(kwin_script_nodes(&xml))
+}
+
+#[cfg(target_os = "linux")]
+async fn unload_kwin_fillers(scripting: &zbus::Proxy<'_>, fillers: &[String]) {
+    for p in fillers {
+        let _: Result<bool, _> = scripting.call("unloadScript", &(p.as_str(),)).await;
+    }
+}
+
+/// Unload everything [`load_and_start_kwin_script`] left loaded.
+#[cfg(target_os = "linux")]
+async fn unload_kwin_script(conn: &zbus::Connection, loaded: &LoadedKwinScript) {
+    if let Ok(scripting) = kwin_scripting(conn).await {
+        for p in loaded.plugins() {
+            let _: Result<bool, _> = scripting.call("unloadScript", &(p,)).await;
+        }
+    }
 }
 
 /// One mapped Hyprland client, as reported by `hyprctl clients -j`.
@@ -1267,40 +1405,13 @@ mod kwin_bridge {
             KwinError::Failed(e.to_string())
         })?;
 
-        let id: i32 = match scripting
-            .call(
-                "loadScript",
-                &(path.to_string_lossy().as_ref(), plugin.as_str()),
-            )
-            .await
-        {
-            Ok(id) if id >= 0 => id,
-            Ok(id) => {
-                bridge.pending.lock().unwrap().remove(&token);
-                let _ = std::fs::remove_file(&path);
-                return Err(KwinError::Failed(format!("loadScript returned {id}")));
-            }
-            Err(e) => {
-                bridge.pending.lock().unwrap().remove(&token);
-                let _ = std::fs::remove_file(&path);
-                return Err(KwinError::Failed(format!("loadScript: {e}")));
-            }
-        };
-
-        let script_path = format!("/Scripting/Script{id}");
+        let mut loaded = None;
         let result = async {
-            let script = zbus::Proxy::new(
-                &bridge.conn,
-                "org.kde.KWin",
-                script_path.as_str(),
-                "org.kde.kwin.Script",
-            )
-            .await
-            .map_err(|e| KwinError::Failed(e.to_string()))?;
-            script
-                .call::<_, _, ()>("run", &())
-                .await
-                .map_err(|e| KwinError::Failed(format!("run: {e}")))?;
+            loaded = Some(
+                super::load_and_start_kwin_script(&bridge.conn, &path, &plugin)
+                    .await
+                    .map_err(KwinError::Failed)?,
+            );
 
             match tokio::time::timeout(Duration::from_secs(3), rx).await {
                 Ok(Ok(payload)) => Ok(payload),
@@ -1317,8 +1428,13 @@ mod kwin_bridge {
         bridge.pending.lock().unwrap().remove(&token);
         // Detach script unload and temp-file cleanup so capture/recall return
         // the millisecond KWin's callDBus reply lands.
+        // A failed load or run already unloaded everything it loaded.
         tokio::spawn(async move {
-            let _: Result<bool, _> = scripting.call("unloadScript", &(plugin.as_str(),)).await;
+            if let Some(loaded) = loaded {
+                for p in loaded.plugins() {
+                    let _: Result<bool, _> = scripting.call("unloadScript", &(p,)).await;
+                }
+            }
             let _ = std::fs::remove_file(&path);
         });
         result
