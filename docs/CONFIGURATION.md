@@ -944,7 +944,7 @@ Chunks are only used for recordings too long to decode in one pass within `eager
 **Default:** `250`
 **Required:** No
 
-The longest expected one-pass decode, in milliseconds, for which eager processing transcribes the whole recording in one pass instead of combining chunks. Voxtype learns how fast the engine decodes from a short calibration when the model loads and from every decode after that.
+The longest expected one-pass decode, in milliseconds, for which eager processing transcribes the whole recording in one pass instead of combining chunks. Voxtype learns how fast the engine decodes from every decode, plus a short calibration when a local non-Whisper engine (Parakeet, Moonshine and the other ONNX engines) is loaded at startup. Until it has timings, only recordings of 10 seconds or less are decoded in one pass.
 
 - Raise it to trade a little end-of-dictation latency for accuracy on longer recordings, for example `1000` on a CPU-only machine.
 - `0` always combines chunks, the behavior before this setting existed.

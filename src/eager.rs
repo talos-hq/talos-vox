@@ -368,6 +368,12 @@ impl DecodeCostModel {
         self.history.push_back((audio_secs, elapsed_secs));
     }
 
+    /// Number of decodes on record.
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> usize {
+        self.history.len()
+    }
+
     /// Estimated seconds to decode `audio_secs` of audio, or `None` before
     /// any decode has been timed.
     pub fn estimate(&self, audio_secs: f32) -> Option<f32> {

@@ -1212,23 +1212,60 @@ fn read_model_override() -> Option<String> {
 /// Result type for transcription task
 type TranscriptionResult = std::result::Result<String, crate::error::TranscribeError>;
 
-fn lock_cost(
-    cost: &std::sync::Mutex<eager::DecodeCostModel>,
-) -> std::sync::MutexGuard<'_, eager::DecodeCostModel> {
-    // The model holds only timings: a panic mid-update can't leave it
-    // meaningfully inconsistent, so recover rather than propagate poison.
-    cost.lock().unwrap_or_else(|e| e.into_inner())
+/// Decode timings for the primary engine, feeding the eager cost model.
+///
+/// A decode is only recorded when it had the engine to itself from start to
+/// finish. Engines serialize decodes (Parakeet behind a Mutex), so a decode
+/// that overlapped another one may have spent part of its time waiting, and
+/// recording it would make one pass look slower than it is.
+#[derive(Default)]
+struct CostTracker {
+    model: std::sync::Mutex<eager::DecodeCostModel>,
+    active: std::sync::atomic::AtomicUsize,
+}
+
+impl CostTracker {
+    fn model(&self) -> std::sync::MutexGuard<'_, eager::DecodeCostModel> {
+        // The model holds only timings: a panic mid-update can't leave it
+        // meaningfully inconsistent, so recover rather than propagate poison.
+        self.model.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forget every timing, for when the engine instance is replaced.
+    fn reset(&self) {
+        *self.model() = eager::DecodeCostModel::default();
+    }
+
+    /// Run `decode` on `audio_secs` of audio and record how long it took,
+    /// unless another decode overlapped it.
+    fn timed<T, E>(
+        &self,
+        audio_secs: f32,
+        decode: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        use std::sync::atomic::Ordering;
+        let alone_at_start = self.active.fetch_add(1, Ordering::SeqCst) == 0;
+        let start = Instant::now();
+        let result = decode();
+        let elapsed = start.elapsed().as_secs_f32();
+        let alone_at_end = self.active.fetch_sub(1, Ordering::SeqCst) == 1;
+        if alone_at_start && alone_at_end && result.is_ok() {
+            self.model().record(audio_secs, elapsed);
+        }
+        result
+    }
 }
 
 /// Decode one eager span (a chunk, the tail, or the whole recording) on a
-/// blocking thread, timing the decode for the cost model. A span with no
-/// speech is skipped rather than transcribed: engines like Whisper invent
-/// text for silence, and Parakeet hallucinates on silent tails.
+/// blocking thread, timing the decode for the cost model when `cost` is
+/// given. A span with no speech is skipped rather than transcribed: engines
+/// like Whisper invent text for silence, and Parakeet hallucinates on silent
+/// tails.
 fn decode_span(
     audio: &[f32],
     transcriber: &dyn Transcriber,
     vad: Option<&dyn crate::vad::VoiceActivityDetector>,
-    cost: &std::sync::Mutex<eager::DecodeCostModel>,
+    cost: Option<&CostTracker>,
 ) -> TranscriptionResult {
     const SR: f32 = 16_000.0;
     if let Some(vad) = vad {
@@ -1244,10 +1281,10 @@ fn decode_span(
             Err(e) => tracing::warn!("VAD failed on eager span, decoding anyway: {}", e),
         }
     }
-    let start = Instant::now();
-    let text = transcriber.transcribe(audio)?;
-    lock_cost(cost).record(audio.len() as f32 / SR, start.elapsed().as_secs_f32());
-    Ok(text)
+    match cost {
+        Some(cost) => cost.timed(audio.len() as f32 / SR, || transcriber.transcribe(audio)),
+        None => transcriber.transcribe(audio),
+    }
 }
 
 /// Background construction of a transcriber.
@@ -1351,7 +1388,7 @@ pub struct Daemon {
     // How long the active engine takes to decode a clip of a given length,
     // learned from timed decodes. Decides between a one-pass final decode
     // and eager chunks (#54).
-    decode_cost: Arc<std::sync::Mutex<eager::DecodeCostModel>>,
+    decode_cost: Arc<CostTracker>,
     // Voice Activity Detection (filters silence-only recordings)
     vad: Option<Arc<dyn crate::vad::VoiceActivityDetector>>,
     // Meeting mode daemon (optional, created when meeting starts)
@@ -2711,6 +2748,8 @@ impl Daemon {
                             Ok(Ok(t)) => {
                                 let t: Arc<dyn Transcriber> = Arc::from(t);
                                 self.transcriber_preloaded = Some(t.clone());
+                                self.decode_cost.reset();
+                                self.spawn_decode_calibration();
                                 Ok(t)
                             }
                             Ok(Err(e)) => {
@@ -3330,9 +3369,14 @@ impl Daemon {
         );
 
         let vad = self.vad.clone();
-        let cost = self.decode_cost.clone();
+        let cost = self.cost_for(&transcriber);
         let task = tokio::task::spawn_blocking(move || {
-            decode_span(&chunk_audio, transcriber.as_ref(), vad.as_deref(), &cost)
+            decode_span(
+                &chunk_audio,
+                transcriber.as_ref(),
+                vad.as_deref(),
+                cost.as_deref(),
+            )
         });
 
         self.eager_chunk_tasks.push((chunk_index, task));
@@ -3343,8 +3387,11 @@ impl Daemon {
     /// from per-second cost before the first dictation (#54). Without it the
     /// first long recording could not know whether one pass fits the budget.
     fn spawn_decode_calibration(&self) {
+        // Soniox is a cloud API: calibrating it would send billable requests
+        // and mostly time the network.
         if !self.config.whisper.eager_processing
             || self.config.whisper.eager_full_pass_budget_ms == 0
+            || self.config.engine == crate::config::TranscriptionEngine::Soniox
         {
             return;
         }
@@ -3353,30 +3400,34 @@ impl Daemon {
         };
         let cost = self.decode_cost.clone();
         tokio::task::spawn_blocking(move || {
-            for secs in [1.0_f32, 8.0] {
+            for secs in [1.0_f32, 6.0] {
                 // Faint deterministic noise rather than digital zeros, so no
                 // engine can take a shortcut on an all-zero input.
                 let audio: Vec<f32> = (0..(secs * 16_000.0) as usize)
                     .map(|i| 1e-3 * ((i.wrapping_mul(2_654_435_761) % 1_000) as f32 / 500.0 - 1.0))
                     .collect();
-                let start = Instant::now();
-                match transcriber.transcribe(&audio) {
-                    Ok(_) => {
-                        let elapsed = start.elapsed().as_secs_f32();
-                        tracing::debug!(
-                            "Eager decode calibration: {:.0}s in {:.3}s",
-                            secs,
-                            elapsed
-                        );
-                        lock_cost(&cost).record(secs, elapsed);
-                    }
-                    Err(e) => {
-                        tracing::debug!("Eager decode calibration skipped: {}", e);
-                        return;
-                    }
+                if let Err(e) = cost.timed(secs, || transcriber.transcribe(&audio)) {
+                    tracing::debug!("Eager decode calibration skipped: {}", e);
+                    return;
                 }
             }
+            tracing::debug!(
+                "Eager decode calibration done: 30 s estimated at {:?}",
+                cost.model().estimate(30.0)
+            );
         });
+    }
+
+    /// The cost tracker to time decodes by `transcriber` with: the shared one
+    /// for the primary engine, none for a per-recording model override,
+    /// whose speed says nothing about the primary engine's.
+    fn cost_for(&self, transcriber: &Arc<dyn Transcriber>) -> Option<Arc<CostTracker>> {
+        let primary = match &self.transcriber_preloaded {
+            Some(preloaded) => std::ptr::addr_eq(Arc::as_ptr(preloaded), Arc::as_ptr(transcriber)),
+            // Whisper draws from model_manager and has no preloaded instance.
+            None => self.config.engine == crate::config::TranscriptionEngine::Whisper,
+        };
+        primary.then(|| self.decode_cost.clone())
     }
 
     /// Resolve the transcriber to use for background eager chunk dispatch
@@ -3426,7 +3477,7 @@ impl Daemon {
         let total = accumulated_audio.len();
         let audio_secs = total as f32 / eager_config.sample_rate as f32;
         let dispatch = {
-            let cost = lock_cost(&self.decode_cost);
+            let cost = self.decode_cost.model();
             eager::should_dispatch_chunks(&cost, audio_secs, &eager_config)
         };
         if !dispatch {
@@ -3604,11 +3655,11 @@ impl Daemon {
 
         let in_flight = std::mem::take(&mut self.eager_chunk_tasks);
         let vad = self.vad.clone();
-        let cost = self.decode_cost.clone();
+        let cost = self.cost_for(&transcriber);
         let eager_config = EagerConfig::from_config(&self.config);
         let audio_duration = accumulated_audio.len() as f32 / 16000.0;
         let full_pass = eager::use_full_pass(
-            &lock_cost(&cost),
+            &self.decode_cost.model(),
             audio_duration,
             eager_config.full_pass_budget_ms,
             chunks_sent,
@@ -3622,8 +3673,9 @@ impl Daemon {
             if full_pass { "one-pass final decode" } else { "combining chunks" },
         );
         if full_pass {
-            // The one-pass result replaces every chunk; don't let queued
-            // chunk decodes hold the engine ahead of it.
+            // The one-pass result replaces every chunk. Aborting stops chunk
+            // decodes that haven't started; one already running still holds
+            // the engine until it finishes, and the one pass waits for it.
             for (_, handle) in &in_flight {
                 handle.abort();
             }
@@ -3646,7 +3698,7 @@ impl Daemon {
                         &accumulated_audio,
                         task_transcriber.as_ref(),
                         vad.as_deref(),
-                        &cost,
+                        cost.as_deref(),
                     )
                 })
                 .await
@@ -3682,7 +3734,7 @@ impl Daemon {
                         &tail_audio,
                         tail_transcriber.as_ref(),
                         tail_vad.as_deref(),
-                        &tail_cost,
+                        tail_cost.as_deref(),
                     )
                 }))
             } else {
@@ -5964,6 +6016,51 @@ mod tests {
         assert_eq!(text, "n96000", "final text must be one pass over all 6 s");
     }
 
+    /// A decode that overlapped another may have waited on the engine, so
+    /// only decodes that ran alone feed the cost model.
+    #[test]
+    fn cost_tracker_records_only_decodes_that_ran_alone() {
+        let tracker = Arc::new(CostTracker::default());
+        let ok: std::result::Result<(), ()> = tracker.timed(2.0, || Ok(()));
+        assert!(ok.is_ok());
+        assert!(tracker.model().estimate(2.0).is_some());
+
+        tracker.reset();
+        assert!(tracker.model().estimate(2.0).is_none());
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let outer = {
+            let tracker = tracker.clone();
+            std::thread::spawn(move || {
+                tracker.timed(3.0, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok::<(), ()>(())
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        tracker.timed(1.0, || Ok::<(), ()>(())).unwrap();
+        release_tx.send(()).unwrap();
+        outer.join().unwrap().unwrap();
+        // The outer decode held the engine throughout, so its time is real;
+        // the inner one started while the outer ran and may have waited.
+        assert_eq!(
+            tracker.model().recorded(),
+            1,
+            "only the decode that never overlapped another is recorded"
+        );
+
+        let failed: std::result::Result<(), ()> = tracker.timed(1.0, || Err(()));
+        assert!(failed.is_err());
+        assert_eq!(
+            tracker.model().recorded(),
+            1,
+            "failed decodes are not timings"
+        );
+    }
+
     /// #54: once decodes have been timed, a recording whose one-pass decode
     /// would blow the budget falls back to chunks instead.
     #[tokio::test]
@@ -5975,7 +6072,7 @@ mod tests {
         daemon.transcriber_preloaded = Some(transcriber.clone());
         {
             // A slow CPU: 0.1 s per second of audio.
-            let mut cost = lock_cost(&daemon.decode_cost);
+            let mut cost = daemon.decode_cost.model();
             cost.record(1.0, 0.1);
             cost.record(8.0, 0.8);
         }

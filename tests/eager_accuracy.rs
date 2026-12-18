@@ -18,7 +18,7 @@
 //! ```text
 //! scripts/fetch-accuracy-clips.sh /tmp/voxtype-clips
 //! VOXTYPE_ACCURACY_CLIPS=/tmp/voxtype-clips \
-//!   cargo test --release --features parakeet --test eager_accuracy -- --ignored --nocapture
+//!   soldr cargo test --release --features parakeet --test eager_accuracy -- --ignored --nocapture
 //! ```
 //!
 //! `VOXTYPE_EAGER_CHUNK_SECS` sets the chunk length (default 5, the config
