@@ -1212,6 +1212,44 @@ fn read_model_override() -> Option<String> {
 /// Result type for transcription task
 type TranscriptionResult = std::result::Result<String, crate::error::TranscribeError>;
 
+fn lock_cost(
+    cost: &std::sync::Mutex<eager::DecodeCostModel>,
+) -> std::sync::MutexGuard<'_, eager::DecodeCostModel> {
+    // The model holds only timings: a panic mid-update can't leave it
+    // meaningfully inconsistent, so recover rather than propagate poison.
+    cost.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Decode one eager span (a chunk, the tail, or the whole recording) on a
+/// blocking thread, timing the decode for the cost model. A span with no
+/// speech is skipped rather than transcribed: engines like Whisper invent
+/// text for silence, and Parakeet hallucinates on silent tails.
+fn decode_span(
+    audio: &[f32],
+    transcriber: &dyn Transcriber,
+    vad: Option<&dyn crate::vad::VoiceActivityDetector>,
+    cost: &std::sync::Mutex<eager::DecodeCostModel>,
+) -> TranscriptionResult {
+    const SR: f32 = 16_000.0;
+    if let Some(vad) = vad {
+        match vad.detect(audio) {
+            Ok(result) if !result.has_speech => {
+                tracing::debug!(
+                    "Eager span ({:.2}s) has no speech, skipping",
+                    audio.len() as f32 / SR
+                );
+                return Ok(String::new());
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("VAD failed on eager span, decoding anyway: {}", e),
+        }
+    }
+    let start = Instant::now();
+    let text = transcriber.transcribe(audio)?;
+    lock_cost(cost).record(audio.len() as f32 / SR, start.elapsed().as_secs_f32());
+    Ok(text)
+}
+
 /// Background construction of a transcriber.
 type TranscriberLoadTask = tokio::task::JoinHandle<
     std::result::Result<Arc<dyn Transcriber>, crate::error::TranscribeError>,
@@ -1310,6 +1348,10 @@ pub struct Daemon {
         usize,
         tokio::task::JoinHandle<std::result::Result<String, crate::error::TranscribeError>>,
     )>,
+    // How long the active engine takes to decode a clip of a given length,
+    // learned from timed decodes. Decides between a one-pass final decode
+    // and eager chunks (#54).
+    decode_cost: Arc<std::sync::Mutex<eager::DecodeCostModel>>,
     // Voice Activity Detection (filters silence-only recordings)
     vad: Option<Arc<dyn crate::vad::VoiceActivityDetector>>,
     // Meeting mode daemon (optional, created when meeting starts)
@@ -1437,6 +1479,7 @@ impl Daemon {
             pending_transcriptions: std::collections::VecDeque::new(),
             transcriber_preloaded: None,
             eager_chunk_tasks: Vec::new(),
+            decode_cost: Arc::default(),
             vad,
             meeting_daemon: None,
             meeting_state_file_path,
@@ -3286,25 +3329,54 @@ impl Daemon {
             chunk_audio.len() as f32 / 16000.0
         );
 
-        // A chunk with no speech is skipped rather than transcribed: engines
-        // like Whisper invent text for silence, and a silent chunk mid-way
-        // through a recording would otherwise land in the output.
         let vad = self.vad.clone();
+        let cost = self.decode_cost.clone();
         let task = tokio::task::spawn_blocking(move || {
-            if let Some(vad) = vad {
-                match vad.detect(&chunk_audio) {
-                    Ok(result) if !result.has_speech => {
-                        tracing::debug!("Chunk {} has no speech, skipping", chunk_index);
-                        return Ok(String::new());
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("VAD failed on chunk {}: {}", chunk_index, e),
-                }
-            }
-            transcriber.transcribe(&chunk_audio)
+            decode_span(&chunk_audio, transcriber.as_ref(), vad.as_deref(), &cost)
         });
 
         self.eager_chunk_tasks.push((chunk_index, task));
+    }
+
+    /// Time the preloaded engine on two silent clips of different lengths,
+    /// in the background, so the eager cost model can tell fixed overhead
+    /// from per-second cost before the first dictation (#54). Without it the
+    /// first long recording could not know whether one pass fits the budget.
+    fn spawn_decode_calibration(&self) {
+        if !self.config.whisper.eager_processing
+            || self.config.whisper.eager_full_pass_budget_ms == 0
+        {
+            return;
+        }
+        let Some(transcriber) = self.transcriber_preloaded.clone() else {
+            return;
+        };
+        let cost = self.decode_cost.clone();
+        tokio::task::spawn_blocking(move || {
+            for secs in [1.0_f32, 8.0] {
+                // Faint deterministic noise rather than digital zeros, so no
+                // engine can take a shortcut on an all-zero input.
+                let audio: Vec<f32> = (0..(secs * 16_000.0) as usize)
+                    .map(|i| 1e-3 * ((i.wrapping_mul(2_654_435_761) % 1_000) as f32 / 500.0 - 1.0))
+                    .collect();
+                let start = Instant::now();
+                match transcriber.transcribe(&audio) {
+                    Ok(_) => {
+                        let elapsed = start.elapsed().as_secs_f32();
+                        tracing::debug!(
+                            "Eager decode calibration: {:.0}s in {:.3}s",
+                            secs,
+                            elapsed
+                        );
+                        lock_cost(&cost).record(secs, elapsed);
+                    }
+                    Err(e) => {
+                        tracing::debug!("Eager decode calibration skipped: {}", e);
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Resolve the transcriber to use for background eager chunk dispatch
@@ -3337,6 +3409,11 @@ impl Daemon {
 
     /// Check for any ready chunks in uncommitted audio and spawn transcription tasks.
     /// Returns the number of new chunks spawned.
+    ///
+    /// Chunks are only decoded once the recording is long enough that the
+    /// final one-pass decode would not fit the latency budget (#54). Until
+    /// then the final text comes from one pass over everything, and chunk
+    /// work would only compete with it for the engine.
     fn process_eager_chunks(
         &mut self,
         accumulated_audio: &[f32],
@@ -3346,9 +3423,19 @@ impl Daemon {
         transcriber: &Arc<dyn Transcriber>,
     ) -> usize {
         let eager_config = EagerConfig::from_config(&self.config);
+        let total = accumulated_audio.len();
+        let audio_secs = total as f32 / eager_config.sample_rate as f32;
+        let dispatch = {
+            let cost = lock_cost(&self.decode_cost);
+            eager::should_dispatch_chunks(&cost, audio_secs, &eager_config)
+        };
+        if !dispatch {
+            return 0;
+        }
+
         let mut spawned = 0;
 
-        while *committed_samples < accumulated_audio.len() {
+        while *committed_samples < total {
             let uncommitted = &accumulated_audio[*committed_samples..];
             let Some(rel_cut) = eager::next_chunk_cut(uncommitted, &eager_config) else {
                 break;
@@ -3517,14 +3604,30 @@ impl Daemon {
 
         let in_flight = std::mem::take(&mut self.eager_chunk_tasks);
         let vad = self.vad.clone();
+        let cost = self.decode_cost.clone();
+        let eager_config = EagerConfig::from_config(&self.config);
         let audio_duration = accumulated_audio.len() as f32 / 16000.0;
+        let full_pass = eager::use_full_pass(
+            &lock_cost(&cost),
+            audio_duration,
+            eager_config.full_pass_budget_ms,
+            chunks_sent,
+        );
         tracing::info!(
-            "Finishing eager recording: {:.1}s of audio, {} chunk(s) completed, {} in flight, {:.2}s tail",
+            "Finishing eager recording: {:.1}s of audio, {} chunk(s) completed, {} in flight, {:.2}s tail, {}",
             audio_duration,
             chunk_results.len(),
             in_flight.len(),
             accumulated_audio.len().saturating_sub(committed_samples) as f32 / 16000.0,
+            if full_pass { "one-pass final decode" } else { "combining chunks" },
         );
+        if full_pass {
+            // The one-pass result replaces every chunk; don't let queued
+            // chunk decodes hold the engine ahead of it.
+            for (_, handle) in &in_flight {
+                handle.abort();
+            }
+        }
 
         let task_transcriber = transcriber.clone();
         let task = tokio::spawn(async move {
@@ -3537,41 +3640,50 @@ impl Daemon {
                 return Ok(String::new());
             }
 
+            if full_pass {
+                let text = tokio::task::spawn_blocking(move || {
+                    decode_span(
+                        &accumulated_audio,
+                        task_transcriber.as_ref(),
+                        vad.as_deref(),
+                        &cost,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    crate::error::TranscribeError::InferenceFailed(format!(
+                        "one-pass decode task failed: {}",
+                        e
+                    ))
+                })??;
+                tracing::info!("One-pass eager transcription: {:?}", text);
+                return Ok(text);
+            }
+
             let tail_start = committed_samples.min(accumulated_audio.len());
-            let tail_slice = &accumulated_audio[tail_start..];
+            let tail_len = accumulated_audio.len() - tail_start;
             let min_tail_samples = if chunks_sent == 0 { 8_000 } else { 4_800 };
 
-            // VAD-gate the remaining tail so silent post-pause audio never
-            // triggers an unnecessary inference or Parakeet silence hallucination.
-            let tail_task = if tail_slice.len() >= min_tail_samples {
-                let tail_audio = tail_slice.to_vec();
+            // VAD-gate the remaining tail (inside decode_span) so silent
+            // post-pause audio never triggers an unnecessary inference or
+            // Parakeet silence hallucination.
+            let tail_task = if tail_len >= min_tail_samples {
+                let tail_audio = accumulated_audio[tail_start..].to_vec();
                 let tail_vad = vad.clone();
                 let tail_transcriber = task_transcriber.clone();
+                let tail_cost = cost.clone();
                 Some(tokio::task::spawn_blocking(move || {
-                    if let Some(ref v) = tail_vad {
-                        match v.detect(&tail_audio) {
-                            Ok(result) if !result.has_speech => {
-                                tracing::debug!(
-                                    "Eager tail ({:.2}s) has no speech, skipping transcription",
-                                    tail_audio.len() as f32 / 16000.0
-                                );
-                                return Ok(String::new());
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    "VAD failed on eager tail, proceeding anyway: {}",
-                                    e
-                                );
-                            }
-                        }
-                    }
                     tracing::debug!(
                         "Transcribing eager tail audio: {:.2}s (from sample {})",
-                        tail_audio.len() as f32 / 16000.0,
+                        tail_len as f32 / 16000.0,
                         tail_start
                     );
-                    tail_transcriber.transcribe(&tail_audio)
+                    decode_span(
+                        &tail_audio,
+                        tail_transcriber.as_ref(),
+                        tail_vad.as_deref(),
+                        &tail_cost,
+                    )
                 }))
             } else {
                 None
@@ -4471,6 +4583,7 @@ impl Daemon {
                     self.transcriber_preloaded = Some(Arc::from(
                         crate::transcribe::create_transcriber(&self.config)?,
                     ));
+                    self.spawn_decode_calibration();
                 }
             }
             tracing::info!("Model loaded, ready for voice input");
@@ -5787,6 +5900,119 @@ mod tests {
         assert!(matches!(&daemon.override_cache, Some((name, _)) if name == "base.en"));
     }
 
+    /// Reports how many samples each call saw, so a test can tell one
+    /// whole-utterance decode from stitched chunk decodes.
+    struct LengthTranscriber;
+    impl Transcriber for LengthTranscriber {
+        fn transcribe(&self, samples: &[f32]) -> TranscriptionResult {
+            Ok(format!("n{}", samples.len()))
+        }
+    }
+
+    fn speech_like(samples: usize) -> Vec<f32> {
+        (0..samples)
+            .map(|i| 0.25 * (i as f32 * 0.08).sin())
+            .collect()
+    }
+
+    fn no_delivery() -> DeliveryContext {
+        DeliveryContext {
+            output_override: None,
+            profile_override: None,
+            auto_submit_override: None,
+            shift_enter_override: None,
+            smart_auto_submit_cli: None,
+            captured_focus: None,
+        }
+    }
+
+    /// #54: when a whole-utterance decode fits the latency budget, the final
+    /// text must come from one pass over all the audio, not from chunks
+    /// decoded without context (which tripled Parakeet's word error rate).
+    #[tokio::test]
+    async fn eager_final_text_is_one_pass_when_it_fits_the_budget() {
+        let transcriber: Arc<dyn Transcriber> = Arc::new(LengthTranscriber);
+        let mut daemon = parakeet_daemon(false);
+        daemon.config.whisper.eager_processing = true;
+        daemon.config.whisper.eager_chunk_secs = 3.0;
+        daemon.transcriber_preloaded = Some(transcriber.clone());
+
+        let audio = speech_like(6 * 16_000);
+        let mut committed = 0usize;
+        let mut chunks_sent = 0usize;
+        let mut tasks_in_flight = 0usize;
+        daemon.process_eager_chunks(
+            &audio,
+            &mut committed,
+            &mut chunks_sent,
+            &mut tasks_in_flight,
+            &transcriber,
+        );
+
+        let mut state = State::EagerRecording {
+            started_at: Instant::now(),
+            model_override: None,
+            accumulated_audio: audio,
+            committed_samples: committed,
+            chunks_sent,
+            chunk_results: Vec::new(),
+            tasks_in_flight,
+        };
+        assert!(daemon.queue_eager_finalization(&mut state, transcriber, no_delivery()));
+        let pending = daemon.pending_transcriptions.pop_front().unwrap();
+        let text = pending.task.await.unwrap().unwrap();
+        assert_eq!(text, "n96000", "final text must be one pass over all 6 s");
+    }
+
+    /// #54: once decodes have been timed, a recording whose one-pass decode
+    /// would blow the budget falls back to chunks instead.
+    #[tokio::test]
+    async fn eager_final_text_uses_chunks_when_one_pass_is_too_slow() {
+        let transcriber: Arc<dyn Transcriber> = Arc::new(LengthTranscriber);
+        let mut daemon = parakeet_daemon(false);
+        daemon.config.whisper.eager_processing = true;
+        daemon.config.whisper.eager_chunk_secs = 3.0;
+        daemon.transcriber_preloaded = Some(transcriber.clone());
+        {
+            // A slow CPU: 0.1 s per second of audio.
+            let mut cost = lock_cost(&daemon.decode_cost);
+            cost.record(1.0, 0.1);
+            cost.record(8.0, 0.8);
+        }
+
+        let audio = speech_like(6 * 16_000);
+        let mut committed = 0usize;
+        let mut chunks_sent = 0usize;
+        let mut tasks_in_flight = 0usize;
+        daemon.process_eager_chunks(
+            &audio,
+            &mut committed,
+            &mut chunks_sent,
+            &mut tasks_in_flight,
+            &transcriber,
+        );
+        assert!(chunks_sent >= 1, "a slow engine must start chunking early");
+
+        let mut state = State::EagerRecording {
+            started_at: Instant::now(),
+            model_override: None,
+            accumulated_audio: audio,
+            committed_samples: committed,
+            chunks_sent,
+            chunk_results: Vec::new(),
+            tasks_in_flight,
+        };
+        assert!(daemon.queue_eager_finalization(&mut state, transcriber, no_delivery()));
+        let pending = daemon.pending_transcriptions.pop_front().unwrap();
+        let text = pending.task.await.unwrap().unwrap();
+        assert_ne!(text, "n96000");
+        let decoded: usize = text
+            .split_whitespace()
+            .map(|t| t[1..].parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(decoded, 96_000, "chunks plus tail cover the recording once");
+    }
+
     #[tokio::test]
     async fn eager_recording_uses_preloaded_parakeet_and_skips_silent_tail() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5809,6 +6035,8 @@ mod tests {
         daemon.config.whisper.eager_processing = true;
         daemon.config.whisper.eager_chunk_secs = 3.0;
         daemon.config.whisper.eager_pause_flush_ms = 300;
+        // This test covers the chunk path: a 0 budget never takes one pass.
+        daemon.config.whisper.eager_full_pass_budget_ms = 0;
         daemon.config.vad.enabled = true;
         daemon.vad = Some(Arc::new(crate::vad::EnergyVad::new(&daemon.config.vad)));
         daemon.transcriber_preloaded = Some(transcriber.clone());

@@ -46,6 +46,9 @@ pub struct EagerConfig {
     pub pause_flush_ms: u32,
     /// Configured upper-bound RMS energy threshold for speech detection.
     pub speech_energy_threshold: f32,
+    /// Largest expected one-pass decode time (ms) for which the final text
+    /// comes from one decode of the whole recording. 0 always uses chunks.
+    pub full_pass_budget_ms: u32,
 }
 
 impl EagerConfig {
@@ -57,6 +60,7 @@ impl EagerConfig {
             sample_rate: 16000,
             pause_flush_ms: config.whisper.eager_pause_flush_ms,
             speech_energy_threshold: 0.001 * (100.0_f32).powf(t),
+            full_pass_budget_ms: config.whisper.eager_full_pass_budget_ms,
         }
     }
 
@@ -67,6 +71,7 @@ impl EagerConfig {
             sample_rate: 16000, // Whisper expects 16kHz
             pause_flush_ms: config.eager_pause_flush_ms,
             speech_energy_threshold: 0.01,
+            full_pass_budget_ms: config.eager_full_pass_budget_ms,
         }
     }
 
@@ -326,9 +331,189 @@ fn smooth_boundary(prev: &mut String, next: &mut String) {
     }
 }
 
+/// Utterances up to this long get a one-pass final decode even before any
+/// decode has been timed: accuracy first, and nothing this short is slow.
+const UNMEASURED_FULL_PASS_SECS: f32 = 10.0;
+
+/// Decodes remembered for the cost model.
+const COST_HISTORY: usize = 32;
+
+/// Audio-length spread the remembered decodes need before a straight-line
+/// fit is trusted to separate fixed overhead from per-second cost.
+const MIN_FIT_SPREAD_SECS: f32 = 2.0;
+
+/// Learns how long the active engine takes to decode a clip of a given
+/// length, from decodes it has already timed.
+///
+/// A decode costs a fixed overhead plus a per-second rate. On a GPU the
+/// overhead dominates (Parakeet: ~0.07 s for 3 s, ~0.18 s for 29 s), so a
+/// plain seconds-per-second ratio taken from short chunks would wildly
+/// overstate long clips. With decodes of varied length on record the model
+/// fits `elapsed = overhead + rate * audio`; until then it scales the worst
+/// observed ratio, which can only overstate the cost.
+#[derive(Debug, Default, Clone)]
+pub struct DecodeCostModel {
+    history: std::collections::VecDeque<(f32, f32)>,
+}
+
+impl DecodeCostModel {
+    /// Record that decoding `audio_secs` of audio took `elapsed_secs`.
+    pub fn record(&mut self, audio_secs: f32, elapsed_secs: f32) {
+        if !(audio_secs > 0.0 && elapsed_secs.is_finite() && elapsed_secs >= 0.0) {
+            return;
+        }
+        if self.history.len() == COST_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((audio_secs, elapsed_secs));
+    }
+
+    /// Estimated seconds to decode `audio_secs` of audio, or `None` before
+    /// any decode has been timed.
+    pub fn estimate(&self, audio_secs: f32) -> Option<f32> {
+        if self.history.is_empty() {
+            return None;
+        }
+        let (min_len, max_len) = self
+            .history
+            .iter()
+            .fold((f32::INFINITY, 0.0_f32), |(lo, hi), &(a, _)| {
+                (lo.min(a), hi.max(a))
+            });
+        if max_len - min_len >= MIN_FIT_SPREAD_SECS {
+            let n = self.history.len() as f32;
+            let mean_a = self.history.iter().map(|&(a, _)| a).sum::<f32>() / n;
+            let mean_e = self.history.iter().map(|&(_, e)| e).sum::<f32>() / n;
+            let (mut cov, mut var) = (0.0_f32, 0.0_f32);
+            for &(a, e) in &self.history {
+                cov += (a - mean_a) * (e - mean_e);
+                var += (a - mean_a) * (a - mean_a);
+            }
+            let rate = (cov / var).max(0.0);
+            let overhead = (mean_e - rate * mean_a).max(0.0);
+            return Some(overhead + rate * audio_secs);
+        }
+        let worst_ratio = self
+            .history
+            .iter()
+            .map(|&(a, e)| e / a)
+            .fold(0.0_f32, f32::max);
+        Some(worst_ratio * audio_secs)
+    }
+
+    /// Whether a one-pass decode of `audio_secs` is expected within
+    /// `budget_ms`. Unmeasured engines get the benefit of the doubt for
+    /// short clips only.
+    pub fn fits(&self, audio_secs: f32, budget_ms: u32) -> bool {
+        if budget_ms == 0 {
+            return false;
+        }
+        match self.estimate(audio_secs) {
+            Some(secs) => secs * 1000.0 <= budget_ms as f32,
+            None => audio_secs <= UNMEASURED_FULL_PASS_SECS,
+        }
+    }
+}
+
+/// Whether the final text should come from one decode of the whole
+/// recording rather than from the eager chunks plus a tail.
+///
+/// With no chunks dispatched the whole recording is the tail, so one pass
+/// costs the same as the chunked path and is always taken.
+pub fn use_full_pass(
+    cost: &DecodeCostModel,
+    audio_secs: f32,
+    budget_ms: u32,
+    chunks_sent: usize,
+) -> bool {
+    chunks_sent == 0 || cost.fits(audio_secs, budget_ms)
+}
+
+/// Whether to start (or keep) decoding chunks while recording continues.
+///
+/// Chunks only pay off when the final one-pass decode will not fit the
+/// budget. If the recording can still grow by another chunk and be decoded
+/// in one pass within budget, chunk work now would be wasted and would
+/// compete with the final decode for the engine.
+pub fn should_dispatch_chunks(
+    cost: &DecodeCostModel,
+    audio_secs: f32,
+    config: &EagerConfig,
+) -> bool {
+    !cost.fits(audio_secs + config.chunk_secs, config.full_pass_budget_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_model_separates_gpu_overhead_from_per_second_cost() {
+        // Measured on an RTX 2080 Ti: overhead dominates.
+        let mut cost = DecodeCostModel::default();
+        cost.record(3.0, 0.07);
+        cost.record(6.0, 0.08);
+        cost.record(12.0, 0.09);
+        cost.record(29.0, 0.18);
+        let est = cost.estimate(30.0).unwrap();
+        assert!((0.15..0.25).contains(&est), "30 s estimate {est}");
+        assert!(cost.fits(30.0, 250));
+        assert!(!cost.fits(30.0, 100));
+    }
+
+    #[test]
+    fn cost_model_scales_the_worst_ratio_until_lengths_vary() {
+        let mut cost = DecodeCostModel::default();
+        assert_eq!(cost.estimate(5.0), None);
+        cost.record(3.0, 0.15);
+        cost.record(3.2, 0.32);
+        // Both near 3 s: no fit, so the worse 0.1 s/s ratio is used.
+        assert!((cost.estimate(10.0).unwrap() - 1.0).abs() < 1e-3);
+        // Garbage timings are ignored.
+        cost.record(0.0, 1.0);
+        cost.record(2.0, f32::NAN);
+        assert_eq!(cost.history.len(), 2);
+    }
+
+    #[test]
+    fn cost_model_forgets_old_decodes() {
+        let mut cost = DecodeCostModel::default();
+        cost.record(1.0, 10.0);
+        for _ in 0..COST_HISTORY {
+            cost.record(4.0, 0.04);
+        }
+        assert!((cost.estimate(4.0).unwrap() - 0.04).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unmeasured_engines_get_one_pass_only_for_short_clips() {
+        let cost = DecodeCostModel::default();
+        assert!(cost.fits(8.0, 250));
+        assert!(!cost.fits(15.0, 250));
+        assert!(!cost.fits(1.0, 0), "a 0 budget never fits");
+    }
+
+    #[test]
+    fn full_pass_is_forced_when_no_chunk_was_sent() {
+        let mut cost = DecodeCostModel::default();
+        cost.record(1.0, 1.0);
+        cost.record(8.0, 8.0);
+        assert!(use_full_pass(&cost, 30.0, 250, 0));
+        assert!(!use_full_pass(&cost, 30.0, 250, 2));
+        assert!(!use_full_pass(&cost, 30.0, 0, 2));
+    }
+
+    #[test]
+    fn chunks_start_only_once_one_pass_could_overrun() {
+        let mut config = test_config();
+        config.chunk_secs = 3.0;
+        config.full_pass_budget_ms = 250;
+        let mut cost = DecodeCostModel::default();
+        cost.record(1.0, 0.05);
+        cost.record(8.0, 0.4); // 0.05 s per second of audio
+        assert!(!should_dispatch_chunks(&cost, 1.0, &config)); // 4 s -> 0.2 s
+        assert!(should_dispatch_chunks(&cost, 3.0, &config)); // 6 s -> 0.3 s
+    }
 
     const SR: usize = 16000;
 
@@ -338,6 +523,7 @@ mod tests {
             sample_rate: 16000,
             pause_flush_ms: 0,
             speech_energy_threshold: 0.01,
+            full_pass_budget_ms: 0,
         }
     }
 
@@ -369,6 +555,7 @@ mod tests {
             sample_rate: 16000,
             pause_flush_ms: 0,
             speech_energy_threshold: 0.01,
+            full_pass_budget_ms: 0,
         };
         assert_eq!(short.search_samples(), 16000); // half of 2s
     }

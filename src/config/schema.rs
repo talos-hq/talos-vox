@@ -1868,6 +1868,15 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
         "Trailing silence in ms after speech that dispatches an eager chunk early (0 disables).",
     ),
     spec(
+        "whisper.eager_full_pass_budget_ms",
+        "whisper",
+        "eager_full_pass_budget_ms",
+        KeyType::Int { min: 0, max: 10000 },
+        "Advanced",
+        "Eager one-pass budget (ms)",
+        "Decode the whole recording in one pass when that is expected to finish within this many ms (0 always combines chunks).",
+    ),
+    spec(
         "whisper.streaming",
         "whisper",
         "streaming",
@@ -2796,6 +2805,7 @@ pub fn resolve(key: &str, cfg: &Config) -> Option<Json> {
         "vad.model" => opt_str(cfg.vad.model.as_ref()),
         "whisper.eager_chunk_secs" => json!(cfg.whisper.eager_chunk_secs),
         "whisper.eager_pause_flush_ms" => json!(cfg.whisper.eager_pause_flush_ms),
+        "whisper.eager_full_pass_budget_ms" => json!(cfg.whisper.eager_full_pass_budget_ms),
         "whisper.streaming" => json!(cfg.whisper.streaming),
         "whisper.remote_timeout_secs" => json!(cfg.whisper.remote_timeout_secs),
         "whisper.remote_send_auto_language" => json!(cfg.whisper.remote_send_auto_language),

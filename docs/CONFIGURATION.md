@@ -880,10 +880,12 @@ Enable eager input processing. When enabled, audio is split into chunks and tran
 
 **How it works:**
 
-1. While recording, audio is split into fixed-size chunks (default 5 seconds)
-2. Each chunk is sent for transcription as soon as it's ready
-3. Recording continues while earlier chunks are being transcribed
-4. When recording stops, all chunk results are combined
+1. While recording, voxtype times how long the engine takes to decode audio
+2. As long as decoding the whole recording in one pass would finish within `eager_full_pass_budget_ms`, nothing is chunked: when recording stops, the recording is transcribed in one pass, which is the most accurate result
+3. Once a recording grows past that, it is split into chunks (default 5 seconds) that are transcribed while recording continues
+4. When recording stops, the remaining tail is transcribed and all chunk results are combined
+
+Each chunk is transcribed without hearing the words around it, so words at a cut are more often wrong. Measured on LibriSpeech with Parakeet TDT 0.6B v2: one pass 2.8% word error rate, 5 second chunks 5.3%, 3 second chunks 9.6%. With a GPU, one pass of 30 seconds takes under 0.2 seconds, so the default budget keeps nearly every dictation in one pass.
 
 **When to use eager processing:**
 - You have a slower CPU where transcription takes several seconds
@@ -933,6 +935,34 @@ voxtype --eager-processing --eager-chunk-secs 3.0 daemon
 **Trade-offs:**
 - Shorter chunks: Faster feedback, but more boundary artifacts
 - Longer chunks: Better accuracy, but less parallelism benefit
+
+Chunks are only used for recordings too long to decode in one pass within `eager_full_pass_budget_ms`.
+
+### eager_full_pass_budget_ms
+
+**Type:** Integer (milliseconds)
+**Default:** `250`
+**Required:** No
+
+The longest expected one-pass decode, in milliseconds, for which eager processing transcribes the whole recording in one pass instead of combining chunks. Voxtype learns how fast the engine decodes from a short calibration when the model loads and from every decode after that.
+
+- Raise it to trade a little end-of-dictation latency for accuracy on longer recordings, for example `1000` on a CPU-only machine.
+- `0` always combines chunks, the behavior before this setting existed.
+
+**Example:**
+```toml
+[whisper]
+eager_processing = true
+eager_full_pass_budget_ms = 500
+```
+
+### eager_pause_flush_ms
+
+**Type:** Integer (milliseconds)
+**Default:** `0` (off)
+**Required:** No
+
+When set, a chunk is also cut early when this much silence follows at least 500 ms of speech. Off by default: cutting at every short pause splits sentences, and each cut is a place a word can be misheard. Only applies once a recording is long enough to be chunked.
 
 ### eager_overlap_secs
 
