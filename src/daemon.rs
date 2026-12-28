@@ -1312,6 +1312,16 @@ struct PendingTranscription {
     delivery: DeliveryContext,
 }
 
+/// Minimum audio samples (500 ms at 16 kHz) required before a recording is
+/// transcribed rather than discarded as an accidental press.
+const MIN_RECORDING_SAMPLES: usize = 8_000;
+
+/// Minimum wall-clock recording duration for overlapping `capture_hovered_focus`
+/// with `capture.stop()` on the non-eager path. Shorter or borderline presses
+/// wait for `capture.stop()`'s exact sample count before touching OS focus so
+/// accidental taps and audio-startup-lagged short presses never steal focus (#58).
+const FOCUS_OVERLAP_MIN_DURATION: Duration = Duration::from_millis(750);
+
 /// Main daemon that orchestrates all components
 pub struct Daemon {
     config: Config,
@@ -1413,6 +1423,9 @@ pub struct Daemon {
     // so the next duck/restore can serialize against it; see
     // `duck_media_streams` for why capturing originals mid-fade is unsafe.
     media_fade_task: Option<tokio::task::JoinHandle<()>>,
+    // OS click / window-activation backend used by `capture_hovered_focus`.
+    // Swappable in unit tests without hitting KWin/D-Bus.
+    click_invoker: Arc<dyn output::click::ClickInvoker>,
 }
 
 impl Daemon {
@@ -1529,6 +1542,7 @@ impl Daemon {
             paused_media_players: Vec::new(),
             ducked_media_streams: Vec::new(),
             media_fade_task: None,
+            click_invoker: Arc::new(output::click::SystemClickInvoker),
         }
     }
 
@@ -3269,7 +3283,7 @@ impl Daemon {
     /// sub-target hook) so selection finishes as soon as recording stops.
     async fn capture_hovered_focus(&self) -> Option<output::click::CapturedFocus> {
         output::click::capture_focus_for_output(
-            &output::click::SystemClickInvoker,
+            self.click_invoker.as_ref(),
             self.config.output.click_to_focus_method,
             Duration::from_millis(self.config.output.click_to_focus_delay_ms as u64),
             self.config.output.focus_capture_command.as_deref(),
@@ -3552,8 +3566,17 @@ impl Daemon {
         audio_capture: &mut Option<Box<dyn AudioCapture>>,
         eager_transcriber: &mut Option<Arc<dyn Transcriber>>,
     ) -> bool {
-        let model_override = match &*state {
-            State::EagerRecording { model_override, .. } => model_override.clone(),
+        let (model_override, chunks_sent, pre_stop_samples) = match &*state {
+            State::EagerRecording {
+                model_override,
+                chunks_sent,
+                accumulated_audio,
+                ..
+            } => (
+                model_override.clone(),
+                *chunks_sent,
+                accumulated_audio.len(),
+            ),
             _ => return false,
         };
 
@@ -3568,23 +3591,30 @@ impl Daemon {
             &delivery.output_override,
             delivery.profile_override.as_deref(),
         );
+        // Only overlap focus activation with `capture.stop()` when we already
+        // know the recording will not be discarded (< 500 ms / < 8,000 samples
+        // with 0 chunks). Short or borderline presses wait for `capture.stop()`
+        // first so accidental taps never steal focus (#58).
+        let can_overlap_focus =
+            should_focus && (chunks_sent > 0 || pre_stop_samples >= MIN_RECORDING_SAMPLES);
         let capture_opt = audio_capture.take();
-        let (stop_result, captured_focus) = tokio::join!(
-            async move {
-                match capture_opt {
-                    Some(mut c) => Some(c.stop().await),
-                    None => None,
-                }
-            },
-            async {
-                if should_focus {
-                    self.capture_hovered_focus().await
-                } else {
-                    None
-                }
-            }
-        );
-        delivery.captured_focus = captured_focus;
+        let (stop_result, mut captured_focus) = if can_overlap_focus {
+            tokio::join!(
+                async move {
+                    match capture_opt {
+                        Some(mut c) => Some(c.stop().await),
+                        None => None,
+                    }
+                },
+                self.capture_hovered_focus()
+            )
+        } else {
+            let stop_res = match capture_opt {
+                Some(mut c) => Some(c.stop().await),
+                None => None,
+            };
+            (stop_res, None)
+        };
 
         if let Some(Ok(final_samples)) = stop_result {
             if let State::EagerRecording {
@@ -3594,6 +3624,34 @@ impl Daemon {
                 accumulated_audio.extend(final_samples);
             }
         }
+
+        let total_samples = match &*state {
+            State::EagerRecording {
+                accumulated_audio, ..
+            } => accumulated_audio.len(),
+            _ => 0,
+        };
+        if chunks_sent == 0 && total_samples < MIN_RECORDING_SAMPLES {
+            let audio_duration = total_samples as f32 / 16000.0;
+            tracing::info!(
+                "Discarding eager recording shorter than 500 ms ({:.2}s)",
+                audio_duration
+            );
+            self.restore_recording_media();
+            self.publish_empty_outcome_for(&delivery);
+            for (_, task) in self.eager_chunk_tasks.drain(..) {
+                task.abort();
+            }
+            *eager_transcriber = None;
+            *state = State::Idle;
+            self.reset_to_idle(state).await;
+            return false;
+        }
+
+        if should_focus && !can_overlap_focus {
+            captured_focus = self.capture_hovered_focus().await;
+        }
+        delivery.captured_focus = captured_focus;
         self.restore_recording_media();
 
         self.play_feedback(SoundEvent::RecordingStop);
@@ -3684,7 +3742,7 @@ impl Daemon {
         let task_transcriber = transcriber.clone();
         let task = tokio::spawn(async move {
             // Skip tiny accidental presses when no chunks were ever dispatched.
-            if chunks_sent == 0 && accumulated_audio.len() < 8_000 {
+            if chunks_sent == 0 && accumulated_audio.len() < MIN_RECORDING_SAMPLES {
                 tracing::info!(
                     "Discarding eager recording shorter than 500 ms ({:.2}s)",
                     audio_duration
@@ -3830,13 +3888,23 @@ impl Daemon {
         // Stop recording before waiting on model loading or doing any
         // transcription work, then restore media immediately.
         if let Some(mut capture) = audio_capture.take() {
-            let (stop_result, captured_focus) = tokio::join!(capture.stop(), async {
-                if should_focus {
-                    self.capture_hovered_focus().await
+            // Only overlap focus activation with `capture.stop()` once the
+            // recording is clearly past the 500 ms discard boundary. Short or
+            // borderline presses wait for `capture.stop()`'s exact sample count
+            // first so accidental taps never steal focus (#58).
+            let (stop_result, captured_focus) =
+                if should_focus && duration >= FOCUS_OVERLAP_MIN_DURATION {
+                    tokio::join!(capture.stop(), self.capture_hovered_focus())
                 } else {
-                    None
-                }
-            });
+                    let stop_res = capture.stop().await;
+                    let focus = match &stop_res {
+                        Ok(samples) if should_focus && samples.len() >= MIN_RECORDING_SAMPLES => {
+                            self.capture_hovered_focus().await
+                        }
+                        _ => None,
+                    };
+                    (stop_res, focus)
+                };
             delivery.captured_focus = captured_focus;
             self.restore_recording_media();
 
@@ -3854,7 +3922,7 @@ impl Daemon {
                     let audio_duration = samples.len() as f32 / 16000.0;
 
                     // Skip if too short (likely accidental press)
-                    if samples.len() < 8_000 {
+                    if samples.len() < MIN_RECORDING_SAMPLES {
                         tracing::info!(
                             "Discarding recording shorter than 500 ms ({:.2}s)",
                             audio_duration
@@ -6789,5 +6857,303 @@ mod tests {
             let holder = std::fs::read_to_string(dir.join("voxtype.lock")).unwrap();
             assert_eq!(holder.trim(), std::process::id().to_string());
         });
+    }
+
+    struct MockAudioCapture {
+        samples: Vec<f32>,
+    }
+
+    #[async_trait::async_trait]
+    impl AudioCapture for MockAudioCapture {
+        async fn start(
+            &mut self,
+        ) -> std::result::Result<tokio::sync::mpsc::Receiver<Vec<f32>>, crate::error::AudioError>
+        {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            Ok(rx)
+        }
+
+        async fn stop(&mut self) -> std::result::Result<Vec<f32>, crate::error::AudioError> {
+            Ok(std::mem::take(&mut self.samples))
+        }
+
+        async fn get_samples(&mut self) -> Vec<f32> {
+            Vec::new()
+        }
+    }
+
+    struct CountingClickInvoker {
+        capture_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl output::click::ClickInvoker for CountingClickInvoker {
+        async fn left_click(
+            &self,
+            _driver_order: Option<&[crate::config::OutputDriver]>,
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        async fn capture_and_activate_hovered(
+            &self,
+        ) -> std::result::Result<output::click::CaptureOutcome, String> {
+            self.capture_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(output::click::CaptureOutcome::Captured(
+                output::click::FocusTarget {
+                    handle: output::click::WindowHandle::Kwin {
+                        internal_id: "{test-window-58}".to_string(),
+                    },
+                    backend: "kwin",
+                    pid: Some(1234),
+                    resource_class: Some("kitty".to_string()),
+                    title: Some("shell".to_string()),
+                    rel_x: Some(0.5),
+                    rel_y: Some(0.5),
+                    already_active: true,
+                    subtarget: None,
+                },
+            ))
+        }
+    }
+
+    fn focus_test_daemon(
+        eager: bool,
+        hook_cmd: Option<String>,
+    ) -> (Daemon, Arc<std::sync::atomic::AtomicUsize>) {
+        let capture_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut daemon = parakeet_daemon(false);
+        daemon.config.whisper.eager_processing = eager;
+        daemon.config.output.mode = OutputMode::Paste;
+        daemon.config.output.click_to_focus = true;
+        daemon.config.output.click_to_focus_method = crate::config::FocusMethod::Activate;
+        daemon.config.output.click_to_focus_delay_ms = 0;
+        daemon.config.output.focus_capture_command = hook_cmd;
+        daemon.config.output.notification.on_recording_stop = false;
+        daemon.config.output.notification.on_transcription = false;
+        daemon.transcriber_preloaded = Some(Arc::new(FixedTranscriber("hello")));
+        daemon.click_invoker = Arc::new(CountingClickInvoker {
+            capture_calls: Arc::clone(&capture_calls),
+        });
+        (daemon, capture_calls)
+    }
+
+    fn test_hook_cmd(marker: &std::path::Path, output: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!("echo {output}> \"{}\" && echo {output}", marker.display())
+        }
+        #[cfg(not(windows))]
+        {
+            format!("echo {output} > '{}' && echo {output}", marker.display())
+        }
+    }
+
+    /// #58: short discarded presses (< 500 ms / < 8,000 samples) on the
+    /// non-eager path must never call `capture_and_activate_hovered` or run
+    /// `focus_capture_command`.
+    #[tokio::test]
+    async fn short_non_eager_press_skips_focus_capture_and_hook_issue_58() {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("hook-ran");
+        let hook_cmd = test_hook_cmd(&marker, "pane-1");
+        let (mut daemon, capture_calls) = focus_test_daemon(false, Some(hook_cmd));
+
+        let mut state = State::Recording {
+            started_at: Instant::now() - Duration::from_millis(120),
+            model_override: None,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: vec![0.1; 1_920],
+        }));
+
+        let started = daemon
+            .start_transcription_task(&mut state, &mut audio_capture, None)
+            .await;
+
+        assert!(!started, "short press must be discarded");
+        assert!(state.is_idle());
+        assert_eq!(
+            capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "short non-eager press must not invoke capture_and_activate_hovered"
+        );
+        assert!(
+            !marker.exists(),
+            "short non-eager press must not run focus_capture_command"
+        );
+    }
+
+    /// #58: short discarded presses (< 500 ms / < 8,000 samples with 0 chunks)
+    /// on the eager path must never call `capture_and_activate_hovered` or run
+    /// `focus_capture_command`.
+    #[tokio::test]
+    async fn short_eager_press_skips_focus_capture_and_hook_issue_58() {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("hook-ran-eager");
+        let hook_cmd = test_hook_cmd(&marker, "pane-1");
+        let (mut daemon, capture_calls) = focus_test_daemon(true, Some(hook_cmd));
+
+        let mut state = State::EagerRecording {
+            started_at: Instant::now() - Duration::from_millis(200),
+            model_override: None,
+            accumulated_audio: vec![0.1; 1_600],
+            committed_samples: 0,
+            chunks_sent: 0,
+            chunk_results: Vec::new(),
+            tasks_in_flight: 0,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: vec![0.1; 1_600],
+        }));
+        let mut eager_transcriber = daemon.transcriber_preloaded.clone();
+
+        let started = daemon
+            .start_eager_finalization_task(&mut state, &mut audio_capture, &mut eager_transcriber)
+            .await;
+
+        assert!(!started, "short eager press must be discarded");
+        assert!(state.is_idle());
+        assert!(daemon.pending_transcriptions.is_empty());
+        assert_eq!(
+            capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "short eager press must not invoke capture_and_activate_hovered"
+        );
+        assert!(
+            !marker.exists(),
+            "short eager press must not run focus_capture_command"
+        );
+    }
+
+    /// #58: a borderline press (wall-clock slightly >= 500 ms) that actually
+    /// captured < 8,000 samples due to audio startup lag must still skip focus
+    /// activation and discard without stealing focus.
+    #[tokio::test]
+    async fn borderline_duration_press_with_short_samples_skips_focus_capture_issue_58() {
+        // Non-eager borderline path
+        let (mut daemon, capture_calls) = focus_test_daemon(false, None);
+        let mut state = State::Recording {
+            started_at: Instant::now() - Duration::from_millis(550),
+            model_override: None,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: vec![0.1; 6_400],
+        }));
+        let started = daemon
+            .start_transcription_task(&mut state, &mut audio_capture, None)
+            .await;
+        assert!(!started);
+        assert_eq!(
+            capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "borderline non-eager press with < 8000 samples must not capture focus"
+        );
+
+        // Eager borderline path
+        let (mut daemon, capture_calls) = focus_test_daemon(true, None);
+        let mut state = State::EagerRecording {
+            started_at: Instant::now() - Duration::from_millis(550),
+            model_override: None,
+            accumulated_audio: vec![0.1; 4_000],
+            committed_samples: 0,
+            chunks_sent: 0,
+            chunk_results: Vec::new(),
+            tasks_in_flight: 0,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: vec![0.1; 2_400],
+        }));
+        let mut eager_transcriber = daemon.transcriber_preloaded.clone();
+        let started = daemon
+            .start_eager_finalization_task(&mut state, &mut audio_capture, &mut eager_transcriber)
+            .await;
+        assert!(!started);
+        assert_eq!(
+            capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "borderline eager press with < 8000 samples must not capture focus"
+        );
+    }
+
+    /// #58: valid recordings (>= 8,000 samples) still capture focus and run
+    /// `focus_capture_command` across both eager and non-eager paths (including
+    /// borderline-duration recordings that do meet the sample threshold).
+    #[tokio::test]
+    async fn valid_press_captures_focus_and_runs_hook_issue_58() {
+        // Non-eager long press (>= 750 ms overlap path)
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("hook-valid");
+        let hook_cmd = test_hook_cmd(&marker, "pane-9");
+        let (mut daemon, capture_calls) = focus_test_daemon(false, Some(hook_cmd));
+
+        let mut state = State::Recording {
+            started_at: Instant::now() - Duration::from_millis(900),
+            model_override: None,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: speech_like(14_400),
+        }));
+        let started = daemon
+            .start_transcription_task(&mut state, &mut audio_capture, None)
+            .await;
+        assert!(started);
+        assert_eq!(capture_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(marker.exists());
+        let pending = daemon.pending_transcriptions.pop_front().unwrap();
+        assert!(matches!(
+            pending.delivery.captured_focus,
+            Some(output::click::CapturedFocus::Target(ref t)) if t.subtarget.as_deref() == Some("pane-9")
+        ));
+        pending.task.abort();
+
+        // Non-eager borderline duration (550 ms) with >= 8,000 samples
+        let (mut daemon, capture_calls) = focus_test_daemon(false, None);
+        let mut state = State::Recording {
+            started_at: Instant::now() - Duration::from_millis(550),
+            model_override: None,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: speech_like(8_800),
+        }));
+        let started = daemon
+            .start_transcription_task(&mut state, &mut audio_capture, None)
+            .await;
+        assert!(started);
+        assert_eq!(capture_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let pending = daemon.pending_transcriptions.pop_front().unwrap();
+        assert!(matches!(
+            pending.delivery.captured_focus,
+            Some(output::click::CapturedFocus::Target(_))
+        ));
+        pending.task.abort();
+
+        // Eager borderline pre-stop (4,000) + final (5,000) = 9,000 samples
+        let (mut daemon, capture_calls) = focus_test_daemon(true, None);
+        let mut state = State::EagerRecording {
+            started_at: Instant::now() - Duration::from_millis(550),
+            model_override: None,
+            accumulated_audio: speech_like(4_000),
+            committed_samples: 0,
+            chunks_sent: 0,
+            chunk_results: Vec::new(),
+            tasks_in_flight: 0,
+        };
+        let mut audio_capture: Option<Box<dyn AudioCapture>> = Some(Box::new(MockAudioCapture {
+            samples: speech_like(5_000),
+        }));
+        let mut eager_transcriber = daemon.transcriber_preloaded.clone();
+        let started = daemon
+            .start_eager_finalization_task(&mut state, &mut audio_capture, &mut eager_transcriber)
+            .await;
+        assert!(started);
+        assert_eq!(capture_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let pending = daemon.pending_transcriptions.pop_front().unwrap();
+        assert!(matches!(
+            pending.delivery.captured_focus,
+            Some(output::click::CapturedFocus::Target(_))
+        ));
+        pending.task.abort();
     }
 }

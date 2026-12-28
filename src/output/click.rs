@@ -84,6 +84,16 @@ pub trait ClickInvoker: Send + Sync {
     async fn recall_target(&self, target: &FocusTarget) -> Result<RecallOutcome, String> {
         recall_captured_target(target).await
     }
+
+    /// Wait (bounded by `timeout`) for the compositor to confirm that `target`
+    /// is now the active window before running `focus_capture_command`.
+    async fn confirm_target_active(
+        &self,
+        target: &FocusTarget,
+        timeout: std::time::Duration,
+    ) -> Result<ActivationConfirmOutcome, String> {
+        confirm_captured_target_active(target, timeout).await
+    }
 }
 
 /// Result of activating the window under the pointer.
@@ -166,6 +176,24 @@ pub enum RecallOutcome {
     TargetGone(String),
     /// This platform cannot recall the captured handle.
     Unsupported(String),
+}
+
+/// Result of waiting for a newly activated [`FocusTarget`] to become the
+/// compositor's active window before running `focus_capture_command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationConfirmOutcome {
+    /// Compositor reported `active_id` (same format as
+    /// [`FocusTarget::id_string`]) as the active window.
+    Confirmed {
+        backend: &'static str,
+        active_id: String,
+    },
+    /// Activation was not confirmed within the bound (compositor remained on a
+    /// different window or timed out).
+    NotConfirmed(String),
+    /// This backend / invoker cannot verify active-window settlement; callers
+    /// fall back to `settle_delay`.
+    Unsupported,
 }
 
 /// Focus state captured when selection finishes, carried alongside a pending
@@ -1082,6 +1110,94 @@ pub fn parse_kwin_recall_payload(payload: &str) -> Result<RecallOutcome, String>
     }
 }
 
+/// KWin script: confirm that the window identified by `@TARGET_ID_JSON@` is
+/// currently active (`workspace.activeWindow`), waiting on KWin's
+/// `windowActivated` signal (with KWin 5 `clientActivated` / `activeClient`
+/// fallback) if activation has not yet settled. The Rust caller enforces the
+/// bounded timeout and unloads this script on completion or expiry.
+pub const KWIN_CONFIRM_ACTIVATION_SCRIPT: &str = r#"
+try {
+    var targetId = @TARGET_ID_JSON@;
+    var reported = false;
+    var connectedSignal = null;
+    var connectedHandler = null;
+    function finish(status, activeId, error) {
+        if (reported) return;
+        reported = true;
+        if (connectedSignal && connectedHandler && connectedSignal.disconnect) {
+            try {
+                connectedSignal.disconnect(connectedHandler);
+            } catch (_ignore) {}
+        }
+        var payload = { status: status };
+        if (activeId !== undefined && activeId !== null) {
+            payload.active_id = String(activeId);
+        }
+        if (error !== undefined && error !== null) {
+            payload.error = String(error);
+        }
+        callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report", "@TOKEN@", JSON.stringify(payload));
+    }
+    var cur = workspace.activeWindow || workspace.activeClient;
+    if (cur && String(cur.internalId) === targetId && !cur.minimized) {
+        finish("confirmed", cur.internalId);
+    } else {
+        var onActivated = function(w) {
+            try {
+                if (w && String(w.internalId) === targetId && !w.minimized) {
+                    finish("confirmed", w.internalId);
+                }
+            } catch (e) {
+                finish("error", null, e);
+            }
+        };
+        if (workspace.windowActivated && workspace.windowActivated.connect) {
+            connectedSignal = workspace.windowActivated;
+            connectedHandler = onActivated;
+            connectedSignal.connect(onActivated);
+        } else if (workspace.clientActivated && workspace.clientActivated.connect) {
+            connectedSignal = workspace.clientActivated;
+            connectedHandler = onActivated;
+            connectedSignal.connect(onActivated);
+        } else {
+            finish("mismatch", cur ? cur.internalId : "");
+        }
+    }
+} catch (e) {
+    callDBus("@BUS@", "/org/voxtype/FocusBridge", "org.voxtype.FocusBridge", "Report", "@TOKEN@", JSON.stringify({ status: "error", error: String(e) }));
+}
+"#;
+
+#[derive(serde::Deserialize)]
+struct KwinConfirmPayload {
+    status: String,
+    #[serde(default)]
+    active_id: String,
+    #[serde(default)]
+    error: String,
+}
+
+/// Parse the JSON payload returned by [`KWIN_CONFIRM_ACTIVATION_SCRIPT`].
+pub fn parse_kwin_confirm_payload(payload: &str) -> Result<ActivationConfirmOutcome, String> {
+    let parsed: KwinConfirmPayload =
+        serde_json::from_str(payload).map_err(|e| format!("invalid KWin confirm JSON: {e}"))?;
+    match parsed.status.as_str() {
+        "confirmed" if !parsed.active_id.is_empty() => Ok(ActivationConfirmOutcome::Confirmed {
+            backend: "kwin",
+            active_id: parsed.active_id,
+        }),
+        "mismatch" => Ok(ActivationConfirmOutcome::NotConfirmed(
+            if parsed.active_id.is_empty() {
+                "KWin reported no active window".to_string()
+            } else {
+                format!("KWin active window remained {}", parsed.active_id)
+            },
+        )),
+        "error" => Err(format!("KWin confirm script error: {}", parsed.error)),
+        other => Err(format!("unexpected KWin confirm status '{other}'")),
+    }
+}
+
 /// Capture a durable handle for the window under the pointer and activate it
 /// immediately without clicking.
 pub async fn capture_and_activate_window_under_pointer() -> Result<CaptureOutcome, String> {
@@ -1122,6 +1238,30 @@ pub async fn recall_captured_target(target: &FocusTarget) -> Result<RecallOutcom
         Ok(RecallOutcome::Unsupported(
             "window recall is not implemented on this platform".to_string(),
         ))
+    }
+}
+
+/// Wait (bounded by `timeout`) for the compositor to confirm that `target` is
+/// currently the active window before running `focus_capture_command`.
+pub async fn confirm_captured_target_active(
+    target: &FocusTarget,
+    timeout: std::time::Duration,
+) -> Result<ActivationConfirmOutcome, String> {
+    #[cfg(target_os = "linux")]
+    {
+        confirm_linux(target, timeout).await
+    }
+    #[cfg(windows)]
+    {
+        let handle = target.handle.clone();
+        tokio::task::spawn_blocking(move || confirm_windows_blocking(&handle, timeout))
+            .await
+            .map_err(|e| format!("activation confirm task failed: {e}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (target, timeout);
+        Ok(ActivationConfirmOutcome::Unsupported)
     }
 }
 
@@ -1232,6 +1372,30 @@ fn apply_target_env(cmd: &mut tokio::process::Command, target: &FocusTarget) {
     );
 }
 
+/// Minimum bounded timeout for confirming compositor activation before
+/// running `focus_capture_command` (#58). Covers heavy compositor lag
+/// (e.g., 43-83 ms kwin_wayland spikes) while failing closed quickly if
+/// activation never settles.
+const ACTIVATION_CONFIRM_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Minimum reply window granted to `rx` after `load_and_start_kwin_script`
+/// succeeds, so a slow D-Bus setup under load does not collapse the reply wait
+/// to zero before KWin's already-queued `callDBus` response arrives.
+#[cfg(target_os = "linux")]
+const KWIN_MIN_REPLY_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Extra grace added to the outer timeout wrapping `confirm_target_active` so
+/// well-behaved backends (such as KWin, including `KWIN_MIN_REPLY_WINDOW`)
+/// finish their own bounded wait and unload cleanly before the outer safety
+/// net triggers.
+const ACTIVATION_CONFIRM_OUTER_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn activation_confirm_timeout(settle_delay: std::time::Duration) -> std::time::Duration {
+    settle_delay
+        .saturating_mul(4)
+        .max(ACTIVATION_CONFIRM_MIN_TIMEOUT)
+}
+
 /// Immediately select and capture the hovered target window (and optional
 /// sub-target via `focus_capture_command`) when the selector/recording
 /// finishes.
@@ -1250,25 +1414,100 @@ pub async fn capture_focus_for_output(
 
     match clicker.capture_and_activate_hovered().await {
         Ok(CaptureOutcome::Captured(mut target)) => {
+            let expected_id = target.id_string();
             tracing::debug!(
                 backend = target.backend,
-                id = %target.id_string(),
+                id = %expected_id,
                 already_active = target.already_active,
                 "Captured and activated hovered input target"
             );
-            if !target.already_active && !settle_delay.is_zero() {
-                tokio::time::sleep(settle_delay).await;
-            }
             if let Some(cmd) = focus_capture_command {
-                match run_focus_capture_hook(cmd, &target).await {
-                    Ok(sub) => {
-                        tracing::debug!(subtarget = ?sub, "focus_capture hook succeeded");
-                        target.subtarget = sub;
+                let should_run_hook = if target.already_active {
+                    true
+                } else {
+                    let confirm_timeout = activation_confirm_timeout(settle_delay);
+                    let outer_timeout =
+                        confirm_timeout.saturating_add(ACTIVATION_CONFIRM_OUTER_GRACE);
+                    match tokio::time::timeout(
+                        outer_timeout,
+                        clicker.confirm_target_active(&target, confirm_timeout),
+                    )
+                    .await
+                    {
+                        Ok(Ok(ActivationConfirmOutcome::Confirmed { backend, active_id })) => {
+                            if active_id == expected_id {
+                                tracing::debug!(
+                                    backend,
+                                    id = %expected_id,
+                                    "Confirmed compositor activation before focus_capture hook"
+                                );
+                                if !settle_delay.is_zero() {
+                                    tokio::time::sleep(settle_delay).await;
+                                }
+                                true
+                            } else {
+                                tracing::warn!(
+                                    backend,
+                                    expected = %expected_id,
+                                    actual = %active_id,
+                                    "Compositor active window did not match captured target; skipping focus_capture hook"
+                                );
+                                false
+                            }
+                        }
+                        Ok(Ok(ActivationConfirmOutcome::Unsupported)) => {
+                            tracing::debug!(
+                                backend = target.backend,
+                                id = %expected_id,
+                                "Activation confirmation unsupported; falling back to settle_delay"
+                            );
+                            if !settle_delay.is_zero() {
+                                tokio::time::sleep(settle_delay).await;
+                            }
+                            true
+                        }
+                        Ok(Ok(ActivationConfirmOutcome::NotConfirmed(why))) => {
+                            tracing::warn!(
+                                backend = target.backend,
+                                id = %expected_id,
+                                reason = %why,
+                                "Compositor activation not confirmed; skipping focus_capture hook"
+                            );
+                            false
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                backend = target.backend,
+                                id = %expected_id,
+                                error = %e,
+                                "Failed to confirm compositor activation; skipping focus_capture hook"
+                            );
+                            false
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                backend = target.backend,
+                                id = %expected_id,
+                                timeout_ms = confirm_timeout.as_millis(),
+                                "Timed out confirming compositor activation; skipping focus_capture hook"
+                            );
+                            false
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!("{e}");
+                };
+                if should_run_hook {
+                    match run_focus_capture_hook(cmd, &target).await {
+                        Ok(sub) => {
+                            tracing::debug!(subtarget = ?sub, "focus_capture hook succeeded");
+                            target.subtarget = sub;
+                        }
+                        Err(e) => {
+                            tracing::warn!("{e}");
+                        }
                     }
                 }
+            } else if !target.already_active && !settle_delay.is_zero() {
+                tokio::time::sleep(settle_delay).await;
             }
             Some(CapturedFocus::Target(target))
         }
@@ -1290,8 +1529,9 @@ pub async fn capture_focus_for_output(
 #[cfg(target_os = "linux")]
 mod kwin_bridge {
     use super::{
-        parse_kwin_capture_payload, parse_kwin_recall_payload, CaptureOutcome, KwinError,
-        RecallOutcome, KWIN_CAPTURE_AND_ACTIVATE_SCRIPT, KWIN_RECALL_SCRIPT,
+        parse_kwin_capture_payload, parse_kwin_confirm_payload, parse_kwin_recall_payload,
+        ActivationConfirmOutcome, CaptureOutcome, KwinError, RecallOutcome,
+        KWIN_CAPTURE_AND_ACTIVATE_SCRIPT, KWIN_CONFIRM_ACTIVATION_SCRIPT, KWIN_RECALL_SCRIPT,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1368,6 +1608,35 @@ mod kwin_bridge {
     }
 
     async fn run_script_for_reply(script_template: &str) -> Result<String, KwinError> {
+        run_script_for_reply_with_timeout(script_template, Duration::from_secs(3))
+            .await?
+            .ok_or_else(|| {
+                KwinError::Failed("timed out waiting for KWin focus callback".to_string())
+            })
+    }
+
+    async fn run_script_for_reply_with_timeout(
+        script_template: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>, KwinError> {
+        let script_template = script_template.to_string();
+        // Run the full KWin script lifecycle in a spawned task so that even if
+        // an outer `tokio::time::timeout` drops this future mid-flight, the
+        // spawned task still completes its cleanup (removing `token` from
+        // `bridge.pending`, unloading the KWin script + fillers, and deleting
+        // the temporary `.js` file) without leaking script slots in KWin.
+        tokio::spawn(async move {
+            run_script_for_reply_with_timeout_inner(&script_template, timeout).await
+        })
+        .await
+        .map_err(|e| KwinError::Failed(format!("KWin script task failed: {e}")))?
+    }
+
+    async fn run_script_for_reply_with_timeout_inner(
+        script_template: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>, KwinError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let bridge = get_bridge().await?;
 
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1413,21 +1682,23 @@ mod kwin_bridge {
                     .map_err(KwinError::Failed)?,
             );
 
-            match tokio::time::timeout(Duration::from_secs(3), rx).await {
-                Ok(Ok(payload)) => Ok(payload),
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(super::KWIN_MIN_REPLY_WINDOW);
+            match tokio::time::timeout(remaining, rx).await {
+                Ok(Ok(payload)) => Ok(Some(payload)),
                 Ok(Err(_)) => Err(KwinError::Failed(
                     "KWin focus callback channel closed".to_string(),
                 )),
-                Err(_) => Err(KwinError::Failed(
-                    "timed out waiting for KWin focus callback".to_string(),
-                )),
+                Err(_) => Ok(None),
             }
         }
         .await;
 
         bridge.pending.lock().unwrap().remove(&token);
         // Detach script unload and temp-file cleanup so capture/recall return
-        // the millisecond KWin's callDBus reply lands.
+        // the millisecond KWin's callDBus reply lands (and any timed-out
+        // confirmation listener is unloaded promptly).
         // A failed load or run already unloaded everything it loaded.
         tokio::spawn(async move {
             if let Some(loaded) = loaded {
@@ -1451,6 +1722,22 @@ mod kwin_bridge {
         let script = KWIN_RECALL_SCRIPT.replace("@TARGET_ID_JSON@", &id_json);
         let payload = run_script_for_reply(&script).await?;
         parse_kwin_recall_payload(&payload).map_err(KwinError::Failed)
+    }
+
+    pub async fn confirm_kwin_active(
+        internal_id: &str,
+        timeout: Duration,
+    ) -> Result<ActivationConfirmOutcome, KwinError> {
+        let id_json = serde_json::to_string(internal_id)
+            .map_err(|e| KwinError::Failed(format!("encode target id: {e}")))?;
+        let script = KWIN_CONFIRM_ACTIVATION_SCRIPT.replace("@TARGET_ID_JSON@", &id_json);
+        match run_script_for_reply_with_timeout(&script, timeout).await? {
+            Some(payload) => parse_kwin_confirm_payload(&payload).map_err(KwinError::Failed),
+            None => Ok(ActivationConfirmOutcome::NotConfirmed(format!(
+                "KWin did not confirm activation of {internal_id} within {}ms",
+                timeout.as_millis()
+            ))),
+        }
     }
 }
 
@@ -1486,6 +1773,91 @@ async fn recall_linux(target: &FocusTarget) -> Result<RecallOutcome, String> {
         WindowHandle::Windows { .. } => Ok(RecallOutcome::Unsupported(
             "cannot recall Windows handle on Linux".to_string(),
         )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn confirm_linux(
+    target: &FocusTarget,
+    timeout: std::time::Duration,
+) -> Result<ActivationConfirmOutcome, String> {
+    match &target.handle {
+        WindowHandle::Kwin { internal_id } => {
+            match kwin_bridge::confirm_kwin_active(internal_id, timeout).await {
+                Ok(outcome) => Ok(outcome),
+                Err(KwinError::Absent(_)) => Ok(ActivationConfirmOutcome::Unsupported),
+                Err(KwinError::Failed(why)) => Err(format!("kwin: {why}")),
+            }
+        }
+        WindowHandle::Hyprland { address } => confirm_hyprland_active(address, timeout).await,
+        WindowHandle::X11 { window_id } => confirm_xdotool_active(*window_id, timeout).await,
+        WindowHandle::Windows { .. } => Ok(ActivationConfirmOutcome::Unsupported),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn confirm_hyprland_active(
+    address: &str,
+    timeout: std::time::Duration,
+) -> Result<ActivationConfirmOutcome, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let poll = std::time::Duration::from_millis(15);
+    loop {
+        let active_addr = hyprctl_json(&["activewindow"])
+            .await
+            .ok()
+            .and_then(|v| v["address"].as_str().map(str::to_string));
+        if active_addr.as_deref() == Some(address) {
+            return Ok(ActivationConfirmOutcome::Confirmed {
+                backend: "hyprland",
+                active_id: address.to_string(),
+            });
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(ActivationConfirmOutcome::NotConfirmed(match active_addr {
+                Some(other) => format!("Hyprland active window remained {other}"),
+                None => "Hyprland reported no active window".to_string(),
+            }));
+        }
+        tokio::time::sleep(poll.min(deadline - now)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn confirm_xdotool_active(
+    window_id: u64,
+    timeout: std::time::Duration,
+) -> Result<ActivationConfirmOutcome, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let poll = std::time::Duration::from_millis(15);
+    loop {
+        let active_id = tokio::process::Command::new("xdotool")
+            .args(["getactivewindow"])
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            });
+        if active_id == Some(window_id) {
+            return Ok(ActivationConfirmOutcome::Confirmed {
+                backend: "xdotool",
+                active_id: window_id.to_string(),
+            });
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(ActivationConfirmOutcome::NotConfirmed(match active_id {
+                Some(other) => format!("X11 active window remained {other}"),
+                None => "X11 reported no active window".to_string(),
+            }));
+        }
+        tokio::time::sleep(poll.min(deadline - now)).await;
     }
 }
 
@@ -1747,4 +2119,38 @@ fn recall_windows_blocking(handle: &WindowHandle) -> Result<RecallOutcome, Strin
         }
     }
     Ok(RecallOutcome::Activated("win32"))
+}
+
+#[cfg(windows)]
+fn confirm_windows_blocking(
+    handle: &WindowHandle,
+    timeout: std::time::Duration,
+) -> Result<ActivationConfirmOutcome, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let WindowHandle::Windows { hwnd } = handle else {
+        return Ok(ActivationConfirmOutcome::Unsupported);
+    };
+    let target = *hwnd as HWND;
+    let deadline = std::time::Instant::now() + timeout;
+    let poll = std::time::Duration::from_millis(15);
+    loop {
+        // SAFETY: read-only query of the current foreground HWND.
+        let active = unsafe { GetForegroundWindow() };
+        if active == target {
+            return Ok(ActivationConfirmOutcome::Confirmed {
+                backend: "win32",
+                active_id: format!("0x{hwnd:x}"),
+            });
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(ActivationConfirmOutcome::NotConfirmed(format!(
+                "Win32 foreground window remained 0x{:x}",
+                active as usize
+            )));
+        }
+        std::thread::sleep(poll.min(deadline - now));
+    }
 }
