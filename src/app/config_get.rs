@@ -7,11 +7,19 @@
 
 use std::path::PathBuf;
 
+use serde::Serialize;
 use voxtype::config::schema;
 use voxtype::config::Config;
 use voxtype::tui::ConfigEditor;
 
 use super::config_set::resolve_config_path_for_write;
+
+#[derive(Serialize)]
+struct ConfigGetJson {
+    key: String,
+    value: serde_json::Value,
+    file_value: serde_json::Value,
+}
 
 /// Print a JSON scalar the way a shell caller wants it: bare strings without
 /// quotes, `null` for absent optionals.
@@ -60,11 +68,11 @@ pub(crate) fn run_config_get(
         None => serde_json::Value::Null,
     };
 
-    let doc = serde_json::json!({
-        "key": found.dotted_key(),
-        "value": value,
-        "file_value": file_value,
-    });
+    let doc = ConfigGetJson {
+        key: found.dotted_key(),
+        value,
+        file_value,
+    };
     println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(())
 }

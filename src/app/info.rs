@@ -6,11 +6,58 @@
 //! `info styles` back the `dynamic_enum` key types in
 //! `voxtype config schema --json`.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::Serialize;
 use voxtype::audio::devices;
 use voxtype::config::Config;
 use voxtype::config_set::{engine_feature_compiled, ENGINE_NAMES};
 use voxtype::model_catalog::{self, ModelHealth, ModelVerification};
 use voxtype::{setup, InfoAction};
+
+#[derive(Serialize)]
+struct ModelStatusJson {
+    name: &'static str,
+    installed: bool,
+    downloadable: bool,
+    download_arg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrupt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problems: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unverifiable_reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct EngineModelsJson {
+    models: Vec<ModelStatusJson>,
+    default: &'static str,
+}
+
+#[derive(Serialize)]
+struct ModelsInfoJson<'a> {
+    engines: BTreeMap<&'a str, EngineModelsJson>,
+    verified: bool,
+}
+
+#[derive(Serialize)]
+struct EngineInfoJson {
+    name: &'static str,
+    compiled: bool,
+    active: bool,
+}
+
+#[derive(Serialize)]
+struct StyleInfoJson<'a> {
+    name: &'a str,
+    dir: &'a Option<PathBuf>,
+    description: &'a Option<String>,
+    active: bool,
+}
 
 /// Dispatch `voxtype info <subcommand>`. `config` is the already-resolved
 /// configuration, so `info engines` marks the engine that would actually run
@@ -157,30 +204,23 @@ impl ModelStatus {
         }
     }
 
-    fn json(&self) -> serde_json::Value {
-        let mut o = serde_json::Map::new();
-        o.insert("name".into(), serde_json::json!(self.name));
-        o.insert("installed".into(), serde_json::json!(self.installed()));
+    fn to_json_entry(&self) -> ModelStatusJson {
+        let problems = self.problems();
+        let corrupt = !problems.is_empty();
         // `name` is the config value; the argument that downloads it is not
         // always the same string, and for five engines there is no such
         // argument at all. Spelling both out keeps a UI from building
         // `--model <name>` and getting a different model or an error.
-        o.insert(
-            "downloadable".into(),
-            serde_json::json!(self.download_arg.is_some()),
-        );
-        o.insert("download_arg".into(), serde_json::json!(self.download_arg));
-        if self.corrupt() {
-            o.insert("corrupt".into(), serde_json::json!(true));
-            o.insert("problems".into(), serde_json::json!(self.problems()));
+        ModelStatusJson {
+            name: self.name,
+            installed: self.installed(),
+            downloadable: self.download_arg.is_some(),
+            download_arg: self.download_arg.clone(),
+            corrupt: corrupt.then_some(true),
+            problems: corrupt.then_some(problems),
+            verified: self.verified_tag(),
+            unverifiable_reason: self.unverifiable_reason(),
         }
-        if let Some(tag) = self.verified_tag() {
-            o.insert("verified".into(), serde_json::json!(tag));
-        }
-        if let Some(why) = self.unverifiable_reason() {
-            o.insert("unverifiable_reason".into(), serde_json::json!(why));
-        }
-        serde_json::Value::Object(o)
     }
 
     /// Left-hand status column, padded so the names line up.
@@ -226,21 +266,22 @@ fn run_models(json: bool, only: Option<&str>, verify: bool) -> anyhow::Result<()
         .collect();
 
     if json {
-        let mut map = serde_json::Map::new();
+        let mut engines = BTreeMap::new();
         for (engine, statuses) in &checked {
-            let models: Vec<serde_json::Value> = statuses.iter().map(ModelStatus::json).collect();
-            map.insert(
-                engine.to_string(),
-                serde_json::json!({
-                    "models": models,
-                    "default": model_catalog::default_model(engine),
-                }),
+            let models: Vec<ModelStatusJson> =
+                statuses.iter().map(ModelStatus::to_json_entry).collect();
+            engines.insert(
+                *engine,
+                EngineModelsJson {
+                    models,
+                    default: model_catalog::default_model(engine),
+                },
             );
         }
-        let doc = serde_json::json!({
-            "engines": serde_json::Value::Object(map),
-            "verified": verify,
-        });
+        let doc = ModelsInfoJson {
+            engines,
+            verified: verify,
+        };
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
@@ -309,14 +350,12 @@ fn run_engines(json: bool, config: &Config) -> anyhow::Result<()> {
     let active = config.engine.name();
 
     if json {
-        let list: Vec<serde_json::Value> = ENGINE_NAMES
+        let list: Vec<EngineInfoJson> = ENGINE_NAMES
             .iter()
-            .map(|name| {
-                serde_json::json!({
-                    "name": name,
-                    "compiled": engine_feature_compiled(name),
-                    "active": *name == active,
-                })
+            .map(|name| EngineInfoJson {
+                name,
+                compiled: engine_feature_compiled(name),
+                active: *name == active,
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&list)?);
@@ -343,15 +382,13 @@ fn run_styles(json: bool, config: &Config) -> anyhow::Result<()> {
     let active = config.osd.style.as_str();
 
     if json {
-        let list: Vec<serde_json::Value> = styles
+        let list: Vec<StyleInfoJson<'_>> = styles
             .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "name": s.name,
-                    "dir": s.dir,
-                    "description": s.description,
-                    "active": s.name == active,
-                })
+            .map(|s| StyleInfoJson {
+                name: &s.name,
+                dir: &s.dir,
+                description: &s.description,
+                active: s.name == active,
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&list)?);

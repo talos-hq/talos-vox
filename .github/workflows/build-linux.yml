@@ -81,6 +81,7 @@ jobs:
             runner: ubuntu-24.04
             glibc_cap: '2.39'
             check_no_avx512: false
+            upload_osd: true
             companion_libs: ''
             timeout_minutes: 90
           - variant: onnx-avx512
@@ -137,6 +138,7 @@ jobs:
             runner: ubuntu-24.04-arm
             glibc_cap: '2.39'
             check_no_avx512: false
+            upload_osd: true
             companion_libs: ''
             timeout_minutes: 120
     steps:
@@ -392,7 +394,7 @@ jobs:
           echo "✓ OSD binaries start on a v2-floor CPU model."
 
       - name: Upload OSD binaries + audio bridge (ONNX jobs only)
-        if: matrix.variant == 'onnx-avx2' || (matrix.arch == 'aarch64' && matrix.variant == 'onnx')
+        if: matrix.upload_osd == true
         uses: actions/upload-artifact@v4
         with:
           name: voxtype-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}-osd

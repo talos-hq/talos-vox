@@ -7,8 +7,9 @@
 
 use clap::Parser;
 
-use super::Commands;
-use super::ENGINE_NAMES_CSV;
+use super::{
+    Commands, FileModeArg, FocusMethodArg, VadBackendArg, WhisperModeArg, ENGINE_NAMES_CSV,
+};
 
 #[derive(Parser)]
 #[command(name = "voxtype")]
@@ -149,11 +150,13 @@ pub struct Cli {
     /// Whisper execution mode: local, remote, or cli
     #[arg(
         long,
+        value_enum,
+        ignore_case = true,
         value_name = "MODE",
         help_heading = "Whisper",
         hide_short_help = true
     )]
-    pub whisper_mode: Option<String>,
+    pub whisper_mode: Option<WhisperModeArg>,
 
     /// Remote server endpoint URL (for remote whisper mode)
     #[arg(
@@ -346,11 +349,13 @@ pub struct Cli {
     /// File write mode: overwrite or append
     #[arg(
         long,
+        value_enum,
+        ignore_case = true,
         value_name = "MODE",
         help_heading = "Output",
         hide_short_help = true
     )]
-    pub file_mode: Option<String>,
+    pub file_mode: Option<FileModeArg>,
 
     /// Delay before typing starts (ms), helps prevent first character drop
     #[arg(
@@ -510,8 +515,9 @@ pub struct Cli {
     /// How click-to-focus focuses the hovered window: activate (keep the app's text cursor) or click
     #[arg(
         long,
+        value_enum,
+        ignore_case = true,
         value_name = "METHOD",
-        value_parser = ["activate", "click"],
         help_heading = "Output",
         hide_short_help = true,
         long_help = "How click-to-focus focuses the hovered window.\n\
@@ -519,7 +525,7 @@ pub struct Cli {
         own text cursor where you left it (default).\n\
         click: send a real left click, which also moves the text cursor to the pointer."
     )]
-    pub click_to_focus_method: Option<String>,
+    pub click_to_focus_method: Option<FocusMethodArg>,
 
     /// Command run immediately on selection finish to capture a sub-target ID (e.g. a split pane)
     #[arg(
@@ -612,11 +618,13 @@ pub struct Cli {
     /// VAD backend: auto, energy, whisper
     #[arg(
         long,
+        value_enum,
+        ignore_case = true,
         value_name = "BACKEND",
         help_heading = "VAD",
         hide_short_help = true
     )]
-    pub vad_backend: Option<String>,
+    pub vad_backend: Option<VadBackendArg>,
 
     /// Minimum speech duration in milliseconds for VAD
     #[arg(long, value_name = "MS", help_heading = "VAD", hide_short_help = true)]
@@ -733,5 +741,29 @@ mod tests {
             }
             _ => panic!("Expected Transcribe command"),
         }
+    }
+
+    #[test]
+    fn test_typed_cli_enum_flags() {
+        let cli = Cli::parse_from([
+            "voxtype",
+            "--whisper-mode",
+            "REMOTE",
+            "--file-mode",
+            "append",
+            "--vad-backend",
+            "Energy",
+            "--click-to-focus-method",
+            "click",
+        ]);
+        assert_eq!(cli.whisper_mode, Some(WhisperModeArg::Remote));
+        assert_eq!(cli.file_mode, Some(FileModeArg::Append));
+        assert_eq!(cli.vad_backend, Some(VadBackendArg::Energy));
+        assert_eq!(cli.click_to_focus_method, Some(FocusMethodArg::Click));
+
+        assert!(Cli::try_parse_from(["voxtype", "--whisper-mode", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["voxtype", "--file-mode", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["voxtype", "--vad-backend", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["voxtype", "--click-to-focus-method", "bogus"]).is_err());
     }
 }

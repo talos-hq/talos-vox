@@ -180,10 +180,10 @@ pub(crate) async fn dispatch(
         } => {
             // Set before any action runs: every download in this process reads
             // the format from here.
-            let progress_format = setup::progress::ProgressFormat::parse(&progress_format)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Unknown --progress-format '{}'", progress_format)
-                })?;
+            let progress_format = match progress_format {
+                voxtype::ProgressFormatArg::Human => setup::progress::ProgressFormat::Human,
+                voxtype::ProgressFormatArg::Json => setup::progress::ProgressFormat::Json,
+            };
             setup::progress::set_format(progress_format);
             let json_progress = progress_format == setup::progress::ProgressFormat::Json;
 

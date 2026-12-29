@@ -15,6 +15,7 @@
 //! the processed text on stdout. On any failure, the original text is used.
 
 use crate::config::PostProcessConfig;
+use crate::env::{CommandEnvExt, EnvKey};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -25,12 +26,12 @@ use tokio::time::timeout;
 /// Set `VOXTYPE_APP_ID` / `VOXTYPE_APP_TITLE` from `app`, removing any
 /// inherited values first so a missing snapshot always reads as unset.
 fn set_app_env(cmd: &mut Command, app: Option<&crate::context::AppContext>) {
-    cmd.env_remove("VOXTYPE_APP_ID");
-    cmd.env_remove("VOXTYPE_APP_TITLE");
+    cmd.env_remove_key(EnvKey::VoxtypeAppId);
+    cmd.env_remove_key(EnvKey::VoxtypeAppTitle);
     if let Some(app) = app {
-        cmd.env("VOXTYPE_APP_ID", &app.app_id);
+        cmd.env_key(EnvKey::VoxtypeAppId, &app.app_id);
         if let Some(title) = &app.title {
-            cmd.env("VOXTYPE_APP_TITLE", title);
+            cmd.env_key(EnvKey::VoxtypeAppTitle, title);
         }
     }
 }
@@ -106,9 +107,9 @@ impl PostProcessor {
             .stderr(Stdio::piped());
 
         // Always clear to prevent inheriting stale context from parent environment
-        cmd.env_remove("VOXTYPE_CONTEXT");
+        cmd.env_remove_key(EnvKey::VoxtypeContext);
         if let Some(ctx) = context {
-            cmd.env("VOXTYPE_CONTEXT", ctx);
+            cmd.env_key(EnvKey::VoxtypeContext, ctx);
         }
         // The app focused when the recording started (Hyprland/Sway only;
         // unset elsewhere). Cleared first for the same reason as above.
@@ -423,11 +424,11 @@ mod tests {
         // Even if VOXTYPE_CONTEXT is set in parent env, it should be cleared when context is None.
         // Uses current_thread runtime because std::env::set_var is not thread-safe
         // and will become unsafe in Rust edition 2024.
-        std::env::set_var("VOXTYPE_CONTEXT", "stale parent context");
+        EnvKey::VoxtypeContext.set_var("stale parent context");
         let config = make_config("echo \"${VOXTYPE_CONTEXT:-unset}\"", 5000);
         let processor = PostProcessor::new(&config);
         let result = processor.process_with_context("text", None).await;
-        std::env::remove_var("VOXTYPE_CONTEXT");
+        EnvKey::VoxtypeContext.remove_var();
         assert_eq!(result, "unset");
     }
 
@@ -437,8 +438,8 @@ mod tests {
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg("echo \"${VOXTYPE_APP_ID:-unset}|${VOXTYPE_APP_TITLE:-unset}\"")
-                .env("VOXTYPE_APP_ID", "inherited")
-                .env("VOXTYPE_APP_TITLE", "inherited")
+                .env_key(EnvKey::VoxtypeAppId, "inherited")
+                .env_key(EnvKey::VoxtypeAppTitle, "inherited")
                 .stdout(Stdio::piped());
             set_app_env(&mut cmd, app.as_ref());
             let out = cmd.output().await.unwrap();

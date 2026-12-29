@@ -48,6 +48,7 @@
 //!   with the matching desktop layout active
 
 use super::TextOutput;
+use crate::env::{CommandEnvExt, EnvKey};
 use crate::error::OutputError;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -129,9 +130,10 @@ impl DotoolOutput {
     #[cfg(unix)]
     fn daemon_pipe_path() -> Option<PathBuf> {
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-        let path = std::env::var("DOTOOL_PIPE")
+        let path = EnvKey::DotoolPipe
+            .get_string()
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp/dotool-pipe"));
+            .unwrap_or_else(|| PathBuf::from("/tmp/dotool-pipe"));
         let meta = std::fs::metadata(&path).ok()?;
         if !meta.file_type().is_fifo() {
             return None;
@@ -246,16 +248,16 @@ impl TextOutput for DotoolOutput {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(ref pipe) = invocation.pipe {
-            cmd.env("DOTOOL_PIPE", pipe);
+            cmd.env_key(EnvKey::DotoolPipe, pipe);
         }
         if invocation.set_layout_env {
             if let Some(ref layout) = self.xkb_layout {
-                cmd.env("DOTOOL_XKB_LAYOUT", layout);
-                cmd.env("XKB_DEFAULT_LAYOUT", layout);
+                cmd.env_key(EnvKey::DotoolXkbLayout, layout);
+                cmd.env_key(EnvKey::XkbDefaultLayout, layout);
             }
             if let Some(ref variant) = self.xkb_variant {
-                cmd.env("DOTOOL_XKB_VARIANT", variant);
-                cmd.env("XKB_DEFAULT_VARIANT", variant);
+                cmd.env_key(EnvKey::DotoolXkbVariant, variant);
+                cmd.env_key(EnvKey::XkbDefaultVariant, variant);
             }
         }
 
@@ -422,8 +424,8 @@ mod tests {
             // Allow re-entry on a poisoned lock; one panicking test
             // shouldn't break every subsequent test in the same file.
             let lock = DOTOOL_PIPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prior = std::env::var("DOTOOL_PIPE").ok();
-            std::env::set_var("DOTOOL_PIPE", value);
+            let prior = EnvKey::DotoolPipe.get_string();
+            EnvKey::DotoolPipe.set_var(value);
             Self { prior, _lock: lock }
         }
     }
@@ -431,8 +433,8 @@ mod tests {
     impl Drop for DotoolPipeEnvGuard {
         fn drop(&mut self) {
             match self.prior.take() {
-                Some(v) => std::env::set_var("DOTOOL_PIPE", v),
-                None => std::env::remove_var("DOTOOL_PIPE"),
+                Some(v) => EnvKey::DotoolPipe.set_var(v),
+                None => EnvKey::DotoolPipe.remove_var(),
             }
         }
     }

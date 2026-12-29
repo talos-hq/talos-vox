@@ -2390,10 +2390,13 @@ pub enum ValueError {
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
     match raw.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" | "enabled" => Some(true),
-        "false" | "0" | "no" | "off" | "disabled" => Some(false),
-        _ => None,
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        other => crate::env::parse_flag_str(other),
     }
 }
 

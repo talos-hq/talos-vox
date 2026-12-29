@@ -19,8 +19,9 @@
 
 use super::binary::{install_active_binary, resolve_active_binary};
 use super::symlink;
+use crate::env::EnvKey;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -497,8 +498,8 @@ fn gpu_selection_advice(vendors: &[GpuVendor], selected: Option<GpuVendor>) -> V
 }
 
 pub fn get_selected_gpu_vendor() -> Option<GpuVendor> {
-    std::env::var("VOXTYPE_VULKAN_DEVICE")
-        .ok()
+    EnvKey::VoxtypeVulkanDevice
+        .get_string()
         .and_then(|val| match val.to_lowercase().as_str() {
             "nvidia" | "nv" => Some(GpuVendor::Nvidia),
             "amd" | "radeon" => Some(GpuVendor::Amd),
@@ -643,8 +644,8 @@ pub fn wait_for_render_node(timeout: Duration) -> bool {
 pub fn apply_gpu_selection() -> Option<GpuVendor> {
     if let Some(vendor) = get_selected_gpu_vendor() {
         // Only set if not already set by user
-        if std::env::var("VK_LOADER_DRIVERS_SELECT").is_err() {
-            std::env::set_var("VK_LOADER_DRIVERS_SELECT", vendor.vulkan_driver_glob());
+        if !crate::env::EnvKey::VkLoaderDriversSelect.is_set() {
+            crate::env::EnvKey::VkLoaderDriversSelect.set_var(vendor.vulkan_driver_glob());
         }
         Some(vendor)
     } else {
@@ -657,6 +658,52 @@ pub fn apply_gpu_selection() -> Option<GpuVendor> {
 const VULKAN_LIBRARY: &str = "vulkan-1.dll";
 #[cfg(not(windows))]
 const VULKAN_LIBRARY: &str = "libvulkan.so.1";
+
+/// Debian/Ubuntu multiarch library directory tuple for Linux hosts (`STR-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxMultiarch {
+    X86_64,
+    Aarch64,
+    Arm,
+    Riscv64,
+}
+
+impl LinuxMultiarch {
+    fn from_arch(arch: &str) -> Option<Self> {
+        match arch {
+            "x86_64" => Some(Self::X86_64),
+            "aarch64" => Some(Self::Aarch64),
+            "arm" => Some(Self::Arm),
+            "riscv64" => Some(Self::Riscv64),
+            _ => None,
+        }
+    }
+
+    const fn gnu_triplet(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-linux-gnu",
+            Self::Aarch64 => "aarch64-linux-gnu",
+            Self::Arm => "arm-linux-gnueabihf",
+            Self::Riscv64 => "riscv64-linux-gnu",
+        }
+    }
+}
+
+/// Candidate FHS fallback paths for `libvulkan.so.1` on the given target CPU architecture.
+fn vulkan_fallback_paths_for_arch(arch: &str) -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/usr/lib").join(VULKAN_LIBRARY),
+        PathBuf::from("/usr/lib64").join(VULKAN_LIBRARY),
+    ];
+    if let Some(multiarch) = LinuxMultiarch::from_arch(arch) {
+        paths.push(
+            PathBuf::from("/usr/lib")
+                .join(multiarch.gnu_triplet())
+                .join(VULKAN_LIBRARY),
+        );
+    }
+    paths
+}
 
 /// Check if Vulkan runtime is available
 pub fn check_vulkan_runtime() -> bool {
@@ -675,13 +722,9 @@ pub fn check_vulkan_runtime() -> bool {
     // Fall back to the path check. dlopen can fail in a sandbox that permits
     // the file but not the mapping, and a present library is still worth
     // reporting as available.
-    let vulkan_paths = [
-        "/usr/lib/libvulkan.so.1",
-        "/usr/lib64/libvulkan.so.1",
-        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
-    ];
-
-    vulkan_paths.iter().any(|p| Path::new(p).exists())
+    vulkan_fallback_paths_for_arch(std::env::consts::ARCH)
+        .iter()
+        .any(|p| p.exists())
 }
 
 /// Switch to a different backend (tiered mode only)
@@ -1617,5 +1660,22 @@ GPU1:
     fn parse_ldd_missing_dedupes() {
         let output = "\tlibfoo.so.1 => not found\n\tlibfoo.so.1 => not found\n";
         assert_eq!(parse_ldd_missing(output), vec!["libfoo.so.1"]);
+    }
+
+    #[test]
+    fn vulkan_fallback_paths_follow_target_arch() {
+        let x86 = vulkan_fallback_paths_for_arch("x86_64");
+        assert!(x86.contains(&PathBuf::from(format!(
+            "/usr/lib/x86_64-linux-gnu/{VULKAN_LIBRARY}"
+        ))));
+        let arm64 = vulkan_fallback_paths_for_arch("aarch64");
+        assert!(arm64.contains(&PathBuf::from(format!(
+            "/usr/lib/aarch64-linux-gnu/{VULKAN_LIBRARY}"
+        ))));
+        assert!(!arm64.contains(&PathBuf::from(format!(
+            "/usr/lib/x86_64-linux-gnu/{VULKAN_LIBRARY}"
+        ))));
+        let other = vulkan_fallback_paths_for_arch("sparc64");
+        assert_eq!(other.len(), 2);
     }
 }

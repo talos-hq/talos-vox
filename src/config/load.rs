@@ -2,14 +2,9 @@ use super::parse::parse_config_salvaging;
 use super::{
     Config, LanguageConfig, OpenVinoConfig, OutputMode, SonioxConfig, TranscriptionEngine,
 };
+use crate::env::{env_flag, is_on_value, EnvKey};
 use crate::error::VoxtypeError;
 use std::path::{Path, PathBuf};
-
-/// Parse a boolean from an environment variable value.
-/// Only "1" and "true" (case-insensitive) are truthy; everything else is falsy.
-fn parse_bool_env(val: &str) -> bool {
-    val == "1" || val.eq_ignore_ascii_case("true")
-}
 
 /// Top-level tables that voxtype only reads nested elsewhere, as
 /// `(name, where it belongs)`. Serde ignores them silently, which is how a
@@ -91,52 +86,52 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, VoxtypeError> {
 
     // Override from environment variables
     // Hotkey
-    if let Ok(key) = std::env::var("VOXTYPE_HOTKEY") {
+    if let Some(key) = EnvKey::VoxtypeHotkey.get_string() {
         config.hotkey.key = key;
     }
-    if let Ok(val) = std::env::var("VOXTYPE_HOTKEY_ENABLED") {
-        config.hotkey.enabled = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeHotkeyEnabled.get_string() {
+        config.hotkey.enabled = is_on_value(&val);
     }
-    if let Ok(key) = std::env::var("VOXTYPE_CANCEL_KEY") {
+    if let Some(key) = EnvKey::VoxtypeCancelKey.get_string() {
         config.hotkey.cancel_key = Some(key);
     }
 
     // Whisper / engine
-    if let Ok(model) = std::env::var("VOXTYPE_MODEL") {
+    if let Some(model) = EnvKey::VoxtypeModel.get_string() {
         config.whisper.model = model;
     }
-    if let Ok(engine) = std::env::var("VOXTYPE_ENGINE") {
+    if let Some(engine) = EnvKey::VoxtypeEngine.get_string() {
         match engine.parse::<TranscriptionEngine>() {
             Ok(e) => config.engine = e,
             Err(_) => tracing::warn!("Unknown VOXTYPE_ENGINE value: {}", engine),
         }
     }
-    if let Ok(lang) = std::env::var("VOXTYPE_LANGUAGE") {
+    if let Some(lang) = EnvKey::VoxtypeLanguage.get_string() {
         config.whisper.language = LanguageConfig::from_comma_separated(&lang);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_TRANSLATE") {
-        config.whisper.translate = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeTranslate.get_string() {
+        config.whisper.translate = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_THREADS") {
+    if let Some(val) = EnvKey::VoxtypeThreads.get_string() {
         if let Ok(n) = val.parse::<usize>() {
             config.whisper.threads = Some(n);
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_GPU_ISOLATION") {
-        config.whisper.gpu_isolation = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeGpuIsolation.get_string() {
+        config.whisper.gpu_isolation = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_GPU_DEVICE") {
+    if let Some(val) = EnvKey::VoxtypeGpuDevice.get_string() {
         if let Ok(n) = val.parse::<i32>() {
             config.whisper.gpu_device = Some(n);
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_FLASH_ATTENTION") {
-        config.whisper.flash_attention = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeFlashAttention.get_string() {
+        config.whisper.flash_attention = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_ON_DEMAND_LOADING") {
-        config.whisper.on_demand_loading = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeOnDemandLoading.get_string() {
+        config.whisper.on_demand_loading = is_on_value(&val);
     }
-    if let Ok(dir) = std::env::var("VOXTYPE_OPENVINO_DIR") {
+    if let Some(dir) = EnvKey::VoxtypeOpenvinoDir.get_string() {
         config
             .openvino
             .get_or_insert_with(OpenVinoConfig::default)
@@ -144,36 +139,36 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, VoxtypeError> {
     }
 
     // Audio
-    if let Ok(device) = std::env::var("VOXTYPE_AUDIO_DEVICE") {
+    if let Some(device) = EnvKey::VoxtypeAudioDevice.get_string() {
         config.audio.device = device;
     }
-    if let Ok(val) = std::env::var("VOXTYPE_MAX_DURATION_SECS") {
+    if let Some(val) = EnvKey::VoxtypeMaxDurationSecs.get_string() {
         if let Ok(n) = val.parse::<u32>() {
             config.audio.max_duration_secs = n;
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_AUDIO_FEEDBACK") {
-        config.audio.feedback.enabled = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeAudioFeedback.get_string() {
+        config.audio.feedback.enabled = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_PAUSE_MEDIA") {
-        config.audio.pause_media = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypePauseMedia.get_string() {
+        config.audio.pause_media = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_DUCK_MEDIA") {
-        config.audio.duck_media = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeDuckMedia.get_string() {
+        config.audio.duck_media = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_DUCK_MEDIA_VOLUME_PERCENT") {
+    if let Some(val) = EnvKey::VoxtypeDuckMediaVolumePercent.get_string() {
         if let Ok(n) = val.parse::<u8>() {
             config.audio.duck_media_volume_percent = n.min(150);
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_DUCK_MEDIA_FADE_MS") {
+    if let Some(val) = EnvKey::VoxtypeDuckMediaFadeMs.get_string() {
         if let Ok(n) = val.parse::<u32>() {
             config.audio.duck_media_fade_ms = n;
         }
     }
 
     // Output
-    if let Ok(mode) = std::env::var("VOXTYPE_OUTPUT_MODE") {
+    if let Some(mode) = EnvKey::VoxtypeOutputMode.get_string() {
         config.output.mode = match mode.to_lowercase().as_str() {
             "clipboard" => OutputMode::Clipboard,
             "paste" => OutputMode::Paste,
@@ -181,103 +176,100 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, VoxtypeError> {
             _ => OutputMode::Type,
         };
     }
-    if let Ok(append_text) = std::env::var("VOXTYPE_APPEND_TEXT") {
+    if let Some(append_text) = EnvKey::VoxtypeAppendText.get_string() {
         config.output.append_text = Some(append_text);
     }
-    if std::env::var("VOXTYPE_WTYPE_SHIFT_PREFIX")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if env_flag(EnvKey::VoxtypeWtypeShiftPrefix) {
         config.output.wtype_shift_prefix = true;
     }
-    if let Ok(val) = std::env::var("VOXTYPE_AUTO_SUBMIT") {
-        config.output.auto_submit = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeAutoSubmit.get_string() {
+        config.output.auto_submit = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_SHIFT_ENTER_NEWLINES") {
-        config.output.shift_enter_newlines = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeShiftEnterNewlines.get_string() {
+        config.output.shift_enter_newlines = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_PRE_TYPE_DELAY") {
+    if let Some(val) = EnvKey::VoxtypePreTypeDelay.get_string() {
         if let Ok(n) = val.parse::<u32>() {
             config.output.pre_type_delay_ms = n;
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_TYPE_DELAY") {
+    if let Some(val) = EnvKey::VoxtypeTypeDelay.get_string() {
         if let Ok(n) = val.parse::<u32>() {
             config.output.type_delay_ms = n;
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_FALLBACK_TO_CLIPBOARD") {
-        config.output.fallback_to_clipboard = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeFallbackToClipboard.get_string() {
+        config.output.fallback_to_clipboard = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_SPOKEN_PUNCTUATION") {
-        config.text.spoken_punctuation = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeSpokenPunctuation.get_string() {
+        config.text.spoken_punctuation = is_on_value(&val);
     }
-    if let Ok(keys) = std::env::var("VOXTYPE_PASTE_KEYS") {
+    if let Some(keys) = EnvKey::VoxtypePasteKeys.get_string() {
         config.output.paste_keys = Some(keys);
     }
-    if let Ok(layout) = std::env::var("VOXTYPE_DOTOOL_XKB_LAYOUT") {
+    if let Some(layout) = EnvKey::VoxtypeDotoolXkbLayout.get_string() {
         config.output.dotool_xkb_layout = Some(layout);
     }
-    if let Ok(variant) = std::env::var("VOXTYPE_DOTOOL_XKB_VARIANT") {
+    if let Some(variant) = EnvKey::VoxtypeDotoolXkbVariant.get_string() {
         config.output.dotool_xkb_variant = Some(variant);
     }
-    if let Ok(layout) = std::env::var("VOXTYPE_EITYPE_XKB_LAYOUT") {
+    if let Some(layout) = EnvKey::VoxtypeEitypeXkbLayout.get_string() {
         config.output.eitype_xkb_layout = Some(layout);
     }
-    if let Ok(variant) = std::env::var("VOXTYPE_EITYPE_XKB_VARIANT") {
+    if let Some(variant) = EnvKey::VoxtypeEitypeXkbVariant.get_string() {
         config.output.eitype_xkb_variant = Some(variant);
     }
 
     // Remote whisper
-    if let Ok(endpoint) = std::env::var("VOXTYPE_REMOTE_ENDPOINT") {
+    if let Some(endpoint) = EnvKey::VoxtypeRemoteEndpoint.get_string() {
         config.whisper.remote_endpoint = Some(endpoint);
     }
-    if let Ok(key) = std::env::var("VOXTYPE_WHISPER_API_KEY") {
+    if let Some(key) = EnvKey::VoxtypeWhisperApiKey.get_string() {
         config.whisper.remote_api_key = Some(key);
     }
 
     // Soniox
-    if let Ok(key) = std::env::var("SONIOX_API_KEY") {
+    if let Some(key) = EnvKey::SonioxApiKey.get_string() {
         config
             .soniox
             .get_or_insert_with(SonioxConfig::default)
             .api_key = Some(key);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_RESTORE_CLIPBOARD") {
-        config.output.restore_clipboard = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeRestoreClipboard.get_string() {
+        config.output.restore_clipboard = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_RESTORE_CLIPBOARD_DELAY_MS") {
+    if let Some(val) = EnvKey::VoxtypeRestoreClipboardDelayMs.get_string() {
         if let Ok(ms) = val.parse::<u32>() {
             config.output.restore_clipboard_delay_ms = ms;
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_CLICK_TO_FOCUS") {
-        config.output.click_to_focus = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeClickToFocus.get_string() {
+        config.output.click_to_focus = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_CLICK_TO_FOCUS_METHOD") {
+    if let Some(val) = EnvKey::VoxtypeClickToFocusMethod.get_string() {
         match val.parse::<super::FocusMethod>() {
             Ok(m) => config.output.click_to_focus_method = m,
             Err(e) => tracing::warn!("Ignoring VOXTYPE_CLICK_TO_FOCUS_METHOD: {e}"),
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_CLICK_TO_FOCUS_DELAY_MS") {
+    if let Some(val) = EnvKey::VoxtypeClickToFocusDelayMs.get_string() {
         if let Ok(ms) = val.parse::<u32>() {
             config.output.click_to_focus_delay_ms = ms;
         }
     }
-    if let Ok(val) = std::env::var("VOXTYPE_FOCUS_CAPTURE_COMMAND") {
+    if let Some(val) = EnvKey::VoxtypeFocusCaptureCommand.get_string() {
         config.output.focus_capture_command = if val.is_empty() { None } else { Some(val) };
     }
-    if let Ok(val) = std::env::var("VOXTYPE_FOCUS_RECALL_COMMAND") {
+    if let Some(val) = EnvKey::VoxtypeFocusRecallCommand.get_string() {
         config.output.focus_recall_command = if val.is_empty() { None } else { Some(val) };
     }
-    if let Ok(val) = std::env::var("VOXTYPE_SMART_AUTO_SUBMIT") {
-        config.text.smart_auto_submit = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeSmartAutoSubmit.get_string() {
+        config.text.smart_auto_submit = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_FILTER_FILLERS") {
-        config.text.filter_filler_words = parse_bool_env(&val);
+    if let Some(val) = EnvKey::VoxtypeFilterFillers.get_string() {
+        config.text.filter_filler_words = is_on_value(&val);
     }
-    if let Ok(val) = std::env::var("VOXTYPE_PARAKEET_THREADS") {
+    if let Some(val) = EnvKey::VoxtypeParakeetThreads.get_string() {
         if let Ok(threads) = val.parse::<usize>() {
             if threads > 0 {
                 config.parakeet.get_or_insert_with(Default::default).threads = Some(threads);

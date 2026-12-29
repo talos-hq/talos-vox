@@ -19,10 +19,12 @@
 //! The protocol layer lives here; the binary supplies the tool bodies
 //! through [`ToolHost`], so this file stays testable without a model.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// MCP revision this server implements. A client asking for another
 /// revision gets this one back, and decides whether to continue (per the
@@ -30,7 +32,7 @@ use serde_json::{json, Value};
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// The result of a `transcribe_file` call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Transcript {
     /// Processed text, or empty when VAD found no speech.
     pub text: String,
@@ -62,7 +64,7 @@ pub trait ToolHost {
 }
 
 /// The result of `history_list`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HistoryPage {
     /// Whether `[history] enabled` is on, i.e. new dictations are recorded.
     pub enabled: bool,
@@ -74,7 +76,7 @@ pub struct HistoryPage {
 pub const HISTORY_LIST_MAX: u64 = 500;
 
 /// The result of `dictate_stop`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Dictation {
     /// `ok`, `empty` (no speech, or too short), `timeout` or `error`, as
     /// reported by `voxtype record stop --wait --json`.
@@ -94,136 +96,425 @@ pub struct Dictation {
 /// Default and upper bound for `dictate_stop`'s wait, in seconds.
 pub const DICTATE_STOP_TIMEOUT_SECS: u64 = 120;
 
-fn tool_list() -> Value {
-    json!([
-        {
-            "name": "status",
-            "title": "Voxtype daemon status",
-            "description": "Current voxtype daemon state (idle, recording, transcribing, stopped, ...) \
-                            with model, device and backend. Same object as `voxtype status --format json --extended`.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false }
-        },
-        {
-            "name": "transcribe_file",
-            "title": "Transcribe an audio file",
-            "description": "Transcribe a WAV file with the configured engine and text pipeline \
-                            (replacements, spoken punctuation). Same as `voxtype transcribe <file>`. \
-                            Runs in this process; the daemon is not involved and need not be running.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Path to a WAV file. Relative paths resolve against the server's working directory." },
-                    "engine": { "type": "string", "description": "Override the configured engine for this call (e.g. whisper, parakeet)." }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "text": { "type": "string" },
-                    "engine": { "type": "string" },
-                    "duration_ms": { "type": "integer" },
-                    "speech": { "type": "boolean" }
-                },
-                "required": ["text", "engine", "duration_ms", "speech"]
-            },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false }
-        },
-        {
-            "name": "dictate_start",
-            "title": "Start dictation",
-            "description": "Start recording from the microphone through the running voxtype daemon. \
-                            The transcript is held for dictate_stop instead of being typed into the focused window. \
-                            Fails if the daemon is not running.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
-        },
-        {
-            "name": "dictate_stop",
-            "title": "Stop dictation and return the text",
-            "description": "Stop the recording started by dictate_start and wait for its transcript. \
-                            status is ok (text holds the transcript), empty (no speech or too short), timeout or error.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": DICTATE_STOP_TIMEOUT_SECS, "description": "How long to wait for the transcript (default 120)." }
-                },
-                "additionalProperties": false
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "status": { "type": "string", "enum": ["ok", "empty", "timeout", "error"] },
-                    "text": { "type": "string" },
-                    "message": { "type": ["string", "null"] },
-                    "engine": { "type": "string" },
-                    "model": { "type": "string" },
-                    "language": { "type": ["string", "null"] },
-                    "duration_ms": { "type": "integer" }
-                },
-                "required": ["status", "text", "engine", "model", "language", "duration_ms"]
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
-        },
-        {
-            "name": "history_list",
-            "title": "Recent dictations",
-            "description": "Recent dictations from voxtype's opt-in local history, newest first. \
-                            Empty unless the user enabled [history] in config.toml.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": HISTORY_LIST_MAX, "description": "How many entries (default 20)." }
-                },
-                "additionalProperties": false
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "enabled": { "type": "boolean" },
-                    "entries": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "integer" },
-                                "created_at_ms": { "type": "integer" },
-                                "text": { "type": "string" },
-                                "engine": { "type": "string" },
-                                "model": { "type": "string" }
-                            }
-                        }
-                    }
-                },
-                "required": ["enabled", "entries"]
-            },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false }
-        }
-    ])
+// === Typed MCP JSON-RPC 2.0 wire types ===
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    params: Option<Value>,
 }
 
-fn tool_ok(text: String, structured: Value) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": structured,
-        "isError": false
+#[derive(Serialize)]
+struct JsonRpcSuccess<T: Serialize> {
+    jsonrpc: &'static str,
+    id: Value,
+    result: T,
+}
+
+#[derive(Serialize)]
+struct JsonRpcErrorBody {
+    code: i64,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct JsonRpcErrorResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    error: JsonRpcErrorBody,
+}
+
+#[derive(Serialize)]
+struct EmptyObject {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolsCapability {
+    list_changed: bool,
+}
+
+#[derive(Serialize)]
+struct ServerCapabilities {
+    tools: ToolsCapability,
+}
+
+#[derive(Serialize)]
+struct ServerInfo {
+    name: &'static str,
+    title: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeResult {
+    protocol_version: &'static str,
+    capabilities: ServerCapabilities,
+    server_info: ServerInfo,
+    instructions: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SchemaType {
+    Single(&'static str),
+    Union(&'static [&'static str]),
+}
+
+#[derive(Serialize)]
+struct SchemaProperty {
+    #[serde(rename = "type")]
+    kind: SchemaType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maximum: Option<u64>,
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    enum_values: Option<&'static [&'static str]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Box<ObjectSchema>>,
+}
+
+impl SchemaProperty {
+    const fn simple(kind: &'static str) -> Self {
+        Self {
+            kind: SchemaType::Single(kind),
+            description: None,
+            minimum: None,
+            maximum: None,
+            enum_values: None,
+            items: None,
+        }
+    }
+
+    const fn nullable(kind: &'static str) -> Self {
+        let union: &'static [&'static str] = match kind.as_bytes() {
+            b"string" => &["string", "null"],
+            _ => &["string", "null"],
+        };
+        Self {
+            kind: SchemaType::Union(union),
+            description: None,
+            minimum: None,
+            maximum: None,
+            enum_values: None,
+            items: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ObjectSchema {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    properties: BTreeMap<&'static str, SchemaProperty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<&'static [&'static str]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_properties: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolAnnotations {
+    read_only_hint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destructive_hint: Option<bool>,
+    open_world_hint: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolDefinition {
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    input_schema: ObjectSchema,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_schema: Option<ObjectSchema>,
+    annotations: ToolAnnotations,
+}
+
+#[derive(Serialize)]
+struct ToolsListResult {
+    tools: Vec<ToolDefinition>,
+}
+
+#[derive(Serialize)]
+struct TextContent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCallResult<S: Serialize> {
+    content: [TextContent; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_content: Option<S>,
+    is_error: bool,
+}
+
+#[derive(Serialize)]
+struct DictateStartStructured {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct ToolCallParams {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+fn tool_list() -> Vec<ToolDefinition> {
+    let empty_input = || ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::new(),
+        required: None,
+        additional_properties: Some(false),
+    };
+
+    let transcribe_input = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([
+            (
+                "path",
+                SchemaProperty {
+                    description: Some(
+                        "Path to a WAV file. Relative paths resolve against the server's working directory.",
+                    ),
+                    ..SchemaProperty::simple("string")
+                },
+            ),
+            (
+                "engine",
+                SchemaProperty {
+                    description: Some(
+                        "Override the configured engine for this call (e.g. whisper, parakeet).",
+                    ),
+                    ..SchemaProperty::simple("string")
+                },
+            ),
+        ]),
+        required: Some(&["path"]),
+        additional_properties: Some(false),
+    };
+    let transcribe_output = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([
+            ("text", SchemaProperty::simple("string")),
+            ("engine", SchemaProperty::simple("string")),
+            ("duration_ms", SchemaProperty::simple("integer")),
+            ("speech", SchemaProperty::simple("boolean")),
+        ]),
+        required: Some(&["text", "engine", "duration_ms", "speech"]),
+        additional_properties: None,
+    };
+
+    let dictate_stop_input = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([(
+            "timeout_secs",
+            SchemaProperty {
+                description: Some("How long to wait for the transcript (default 120)."),
+                minimum: Some(1),
+                maximum: Some(DICTATE_STOP_TIMEOUT_SECS),
+                ..SchemaProperty::simple("integer")
+            },
+        )]),
+        required: None,
+        additional_properties: Some(false),
+    };
+    let dictate_stop_output = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([
+            (
+                "status",
+                SchemaProperty {
+                    enum_values: Some(&["ok", "empty", "timeout", "error"]),
+                    ..SchemaProperty::simple("string")
+                },
+            ),
+            ("text", SchemaProperty::simple("string")),
+            ("message", SchemaProperty::nullable("string")),
+            ("engine", SchemaProperty::simple("string")),
+            ("model", SchemaProperty::simple("string")),
+            ("language", SchemaProperty::nullable("string")),
+            ("duration_ms", SchemaProperty::simple("integer")),
+        ]),
+        required: Some(&[
+            "status",
+            "text",
+            "engine",
+            "model",
+            "language",
+            "duration_ms",
+        ]),
+        additional_properties: None,
+    };
+
+    let history_input = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([(
+            "limit",
+            SchemaProperty {
+                description: Some("How many entries (default 20)."),
+                minimum: Some(1),
+                maximum: Some(HISTORY_LIST_MAX),
+                ..SchemaProperty::simple("integer")
+            },
+        )]),
+        required: None,
+        additional_properties: Some(false),
+    };
+    let history_item = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([
+            ("id", SchemaProperty::simple("integer")),
+            ("created_at_ms", SchemaProperty::simple("integer")),
+            ("text", SchemaProperty::simple("string")),
+            ("engine", SchemaProperty::simple("string")),
+            ("model", SchemaProperty::simple("string")),
+        ]),
+        required: None,
+        additional_properties: None,
+    };
+    let history_output = ObjectSchema {
+        kind: "object",
+        properties: BTreeMap::from([
+            ("enabled", SchemaProperty::simple("boolean")),
+            (
+                "entries",
+                SchemaProperty {
+                    items: Some(Box::new(history_item)),
+                    ..SchemaProperty::simple("array")
+                },
+            ),
+        ]),
+        required: Some(&["enabled", "entries"]),
+        additional_properties: None,
+    };
+
+    vec![
+        ToolDefinition {
+            name: "status",
+            title: "Voxtype daemon status",
+            description: "Current voxtype daemon state (idle, recording, transcribing, stopped, ...) \
+                          with model, device and backend. Same object as `voxtype status --format json --extended`.",
+            input_schema: empty_input(),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: None,
+                open_world_hint: false,
+            },
+        },
+        ToolDefinition {
+            name: "transcribe_file",
+            title: "Transcribe an audio file",
+            description: "Transcribe a WAV file with the configured engine and text pipeline \
+                          (replacements, spoken punctuation). Same as `voxtype transcribe <file>`. \
+                          Runs in this process; the daemon is not involved and need not be running.",
+            input_schema: transcribe_input,
+            output_schema: Some(transcribe_output),
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: None,
+                open_world_hint: false,
+            },
+        },
+        ToolDefinition {
+            name: "dictate_start",
+            title: "Start dictation",
+            description: "Start recording from the microphone through the running voxtype daemon. \
+                          The transcript is held for dictate_stop instead of being typed into the focused window. \
+                          Fails if the daemon is not running.",
+            input_schema: empty_input(),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: Some(false),
+                open_world_hint: false,
+            },
+        },
+        ToolDefinition {
+            name: "dictate_stop",
+            title: "Stop dictation and return the text",
+            description: "Stop the recording started by dictate_start and wait for its transcript. \
+                          status is ok (text holds the transcript), empty (no speech or too short), timeout or error.",
+            input_schema: dictate_stop_input,
+            output_schema: Some(dictate_stop_output),
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: Some(false),
+                open_world_hint: false,
+            },
+        },
+        ToolDefinition {
+            name: "history_list",
+            title: "Recent dictations",
+            description: "Recent dictations from voxtype's opt-in local history, newest first. \
+                          Empty unless the user enabled [history] in config.toml.",
+            input_schema: history_input,
+            output_schema: Some(history_output),
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: None,
+                open_world_hint: false,
+            },
+        },
+    ]
+}
+
+fn serialize_tool_result<S: Serialize>(
+    text: String,
+    structured: Option<S>,
+    is_error: bool,
+) -> Value {
+    serde_json::to_value(ToolCallResult {
+        content: [TextContent { kind: "text", text }],
+        structured_content: structured,
+        is_error,
     })
+    .expect("ToolCallResult serialization cannot fail")
+}
+
+fn tool_ok<S: Serialize>(text: String, structured: S) -> Value {
+    serialize_tool_result(text, Some(structured), false)
 }
 
 /// A tool that ran and failed. MCP reports these as a successful JSON-RPC
 /// result with `isError`, so the model sees the reason.
 fn tool_err(message: String) -> Value {
-    json!({ "content": [{ "type": "text", "text": message }], "isError": true })
+    serialize_tool_result::<EmptyObject>(message, None, true)
 }
 
-fn call_tool(host: &dyn ToolHost, params: &Value) -> Result<Value, (i64, String)> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
+fn call_tool(host: &dyn ToolHost, params: Option<Value>) -> Result<Value, (i64, String)> {
+    let parsed: ToolCallParams = match params {
+        Some(v) => serde_json::from_value(v)
+            .map_err(|_| (-32602, "tools/call needs a string \"name\"".to_string()))?,
+        None => ToolCallParams {
+            name: None,
+            arguments: None,
+        },
+    };
+    let name = parsed
+        .name
+        .as_deref()
         .ok_or((-32602, "tools/call needs a string \"name\"".to_string()))?;
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let args = parsed
+        .arguments
+        .unwrap_or_else(|| Value::Object(Default::default()));
     match name {
         "status" => Ok(match host.status() {
             // The text block is the CLI's exact bytes; structuredContent is
@@ -241,20 +532,12 @@ fn call_tool(host: &dyn ToolHost, params: &Value) -> Result<Value, (i64, String)
             ))?;
             let engine = args.get("engine").and_then(Value::as_str);
             Ok(match host.transcribe_file(&PathBuf::from(path), engine) {
-                Ok(t) => {
-                    let structured = json!({
-                        "text": t.text,
-                        "engine": t.engine,
-                        "duration_ms": t.duration_ms,
-                        "speech": t.speech,
-                    });
-                    tool_ok(t.text, structured)
-                }
+                Ok(t) => tool_ok(t.text.clone(), t),
                 Err(e) => tool_err(e),
             })
         }
         "dictate_start" => Ok(match host.dictate_start() {
-            Ok(message) => tool_ok(message.clone(), json!({ "message": message })),
+            Ok(message) => tool_ok(message.clone(), DictateStartStructured { message }),
             Err(e) => tool_err(e),
         }),
         "dictate_stop" => {
@@ -272,29 +555,20 @@ fn call_tool(host: &dyn ToolHost, params: &Value) -> Result<Value, (i64, String)
             };
             Ok(match host.dictate_stop(timeout) {
                 Ok(d) => {
-                    let structured = json!({
-                        "status": d.status,
-                        "text": d.text,
-                        "message": d.message,
-                        "engine": d.engine,
-                        "model": d.model,
-                        "language": d.language,
-                        "duration_ms": d.duration_ms,
-                    });
                     let text = match d.status.as_str() {
-                        "ok" => d.text,
+                        "ok" => d.text.clone(),
                         other => format!(
                             "{other}{}",
-                            d.message.map(|m| format!(": {m}")).unwrap_or_default()
+                            d.message
+                                .as_deref()
+                                .map(|m| format!(": {m}"))
+                                .unwrap_or_default()
                         ),
                     };
                     // Only a real failure is an error; `empty` is a normal
                     // outcome (the user said nothing).
-                    let mut result = tool_ok(text, structured);
-                    if matches!(d.status.as_str(), "error" | "timeout") {
-                        result["isError"] = json!(true);
-                    }
-                    result
+                    let is_error = matches!(d.status.as_str(), "error" | "timeout");
+                    serialize_tool_result(text, Some(d), is_error)
                 }
                 Err(e) => tool_err(e),
             })
@@ -311,10 +585,7 @@ fn call_tool(host: &dyn ToolHost, params: &Value) -> Result<Value, (i64, String)
                     ))?,
             };
             Ok(match host.history_list(limit as usize) {
-                Ok(page) => {
-                    let structured = json!({ "enabled": page.enabled, "entries": page.entries });
-                    tool_ok(page.entries.to_string(), structured)
-                }
+                Ok(page) => tool_ok(page.entries.to_string(), page),
                 Err(e) => tool_err(e),
             })
         }
@@ -322,41 +593,66 @@ fn call_tool(host: &dyn ToolHost, params: &Value) -> Result<Value, (i64, String)
     }
 }
 
+fn success_reply<T: Serialize>(id: Value, result: T) -> Value {
+    serde_json::to_value(JsonRpcSuccess {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })
+    .expect("JsonRpcSuccess serialization cannot fail")
+}
+
+fn dispatch_request(host: &dyn ToolHost, req: JsonRpcRequest) -> Option<Value> {
+    // A message with no id is a notification (or a stray response): never reply.
+    let id = req.id?;
+    let Some(method) = req.method else {
+        return Some(error_reply(id, -32600, "request has no method".into()));
+    };
+    match method.as_str() {
+        "initialize" => Some(success_reply(
+            id,
+            InitializeResult {
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: ServerCapabilities {
+                    tools: ToolsCapability {
+                        list_changed: false,
+                    },
+                },
+                server_info: ServerInfo {
+                    name: "voxtype",
+                    title: "Voxtype",
+                    version: env!("CARGO_PKG_VERSION"),
+                },
+                instructions: "Voice-to-text. `status` reports the dictation daemon; `transcribe_file` transcribes a WAV file locally.",
+            },
+        )),
+        "ping" => Some(success_reply(id, EmptyObject {})),
+        "tools/list" => Some(success_reply(
+            id,
+            ToolsListResult { tools: tool_list() },
+        )),
+        "tools/call" => Some(match call_tool(host, req.params) {
+            Ok(result) => success_reply(id, result),
+            Err((code, msg)) => error_reply(id, code, msg),
+        }),
+        other => Some(error_reply(id, -32601, format!("method not found: {other}"))),
+    }
+}
+
 /// Answer one JSON-RPC message. Returns `None` for notifications, which
 /// get no reply.
 pub fn handle_message(host: &dyn ToolHost, message: &Value) -> Option<Value> {
-    let id = message.get("id").cloned();
-    let method = message.get("method").and_then(Value::as_str);
-    // A message with no id is a notification (or a stray response): never reply.
-    let id = id?;
-    let Some(method) = method else {
-        return Some(error_reply(id, -32600, "request has no method".into()));
-    };
-    let params = message.get("params").cloned().unwrap_or(json!({}));
-    let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": {
-                "name": "voxtype",
-                "title": "Voxtype",
-                "version": env!("CARGO_PKG_VERSION")
-            },
-            "instructions": "Voice-to-text. `status` reports the dictation daemon; `transcribe_file` transcribes a WAV file locally."
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_list() })),
-        "tools/call" => call_tool(host, &params),
-        other => Err((-32601, format!("method not found: {other}"))),
-    };
-    Some(match result {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err((code, msg)) => error_reply(id, code, msg),
-    })
+    let req: JsonRpcRequest = serde_json::from_value(message.clone()).ok()?;
+    dispatch_request(host, req)
 }
 
 fn error_reply(id: Value, code: i64, message: String) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+    serde_json::to_value(JsonRpcErrorResponse {
+        jsonrpc: "2.0",
+        id,
+        error: JsonRpcErrorBody { code, message },
+    })
+    .expect("JsonRpcErrorResponse serialization cannot fail")
 }
 
 /// Serve MCP until `input` reaches EOF. Each line is one JSON-RPC message;
@@ -367,8 +663,8 @@ pub fn serve(host: &dyn ToolHost, input: impl BufRead, mut output: impl Write) -
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => handle_message(host, &message),
+        let reply = match serde_json::from_str::<JsonRpcRequest>(&line) {
+            Ok(req) => dispatch_request(host, req),
             Err(e) => Some(error_reply(
                 Value::Null,
                 -32700,
@@ -386,6 +682,7 @@ pub fn serve(host: &dyn ToolHost, input: impl BufRead, mut output: impl Write) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     struct Fake;
 

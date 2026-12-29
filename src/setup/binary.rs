@@ -11,6 +11,7 @@
 //! applicable.
 
 use super::symlink;
+use crate::config::TranscriptionEngine;
 use serde::Serialize;
 use std::fs;
 use std::io::Write;
@@ -18,6 +19,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use strum::IntoEnumIterator;
 
 pub const LIB_DIR: &str = "/usr/lib/voxtype";
 pub const SYSTEM_BIN: &str = "/usr/bin/voxtype";
@@ -38,27 +40,32 @@ pub const SYSTEM_BIN: &str = "/usr/bin/voxtype";
 /// `binary_path` may be the top-level convenience symlink (e.g.
 /// /usr/lib/voxtype/voxtype-onnx-migraphx) or the canonical real path;
 /// this function canonicalizes before deciding wrapper vs symlink.
-/// Variant basenames that need a wrapper script. The ORT EPs they ship
-/// with (`libonnxruntime_providers_{cuda,migraphx}.so`) resolve their
-/// loader path from argv[0], so /usr/bin/voxtype has to be a script
-/// that execs the real binary by absolute path. Plain symlinks fail
-/// the load and silently fall back to CPU. See issue #443.
-const VARIANTS_NEEDING_WRAPPER: &[&str] = &[
-    "voxtype-onnx-cuda-12",
-    "voxtype-onnx-cuda-13",
-    "voxtype-onnx-migraphx",
-];
+/// Variants that need a wrapper script. The ORT EPs they ship with
+/// (`libonnxruntime_providers_{cuda,migraphx}.so`) resolve their loader path
+/// from argv[0], so /usr/bin/voxtype has to be a script that execs the real
+/// binary by absolute path. Plain symlinks fail the load and silently fall
+/// back to CPU. See issue #443.
+impl Variant {
+    /// Whether `/usr/bin/voxtype` must be a dispatch wrapper script rather
+    /// than a plain symlink for this variant.
+    pub const fn needs_wrapper(self) -> bool {
+        matches!(
+            self,
+            Variant::OnnxCuda12 | Variant::OnnxCuda13 | Variant::OnnxMigraphx
+        )
+    }
 
-/// Return the subdirectory under /usr/lib/voxtype/ where a wrapper-needing
-/// variant's real binary lives. Used to reconstruct the canonical exec
-/// path when fs::canonicalize fails (broken symlink, transient FS error,
-/// etc.) so the wrapper can still be written with the correct target.
-fn variant_subdir(basename: &str) -> Option<&'static str> {
-    match basename {
-        "voxtype-onnx-cuda-12" => Some("cuda-12"),
-        "voxtype-onnx-cuda-13" => Some("cuda-13"),
-        "voxtype-onnx-migraphx" => Some("migraphx"),
-        _ => None,
+    /// Subdirectory under `/usr/lib/voxtype/` where a wrapper-needing
+    /// variant's real binary lives. Used to reconstruct the canonical exec
+    /// path when `fs::canonicalize` fails so the wrapper still points at the
+    /// `.so`-adjacent binary.
+    pub const fn package_subdir(self) -> Option<&'static str> {
+        match self {
+            Variant::OnnxCuda12 => Some("cuda-12"),
+            Variant::OnnxCuda13 => Some("cuda-13"),
+            Variant::OnnxMigraphx => Some("migraphx"),
+            _ => None,
+        }
     }
 }
 
@@ -175,7 +182,8 @@ pub fn install_active_binary(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let needs_wrapper = VARIANTS_NEEDING_WRAPPER.contains(&basename);
+    let parsed_variant = Variant::from_binary_name(basename);
+    let needs_wrapper = parsed_variant.is_some_and(Variant::needs_wrapper);
 
     // Resolve the canonical exec target. If canonicalize succeeds, trust
     // it (follows the full symlink chain to the real binary). If it
@@ -183,7 +191,10 @@ pub fn install_active_binary(
     // (/usr/lib/voxtype/<subdir>/<basename>) so the wrapper still points
     // at the .so-adjacent real binary.
     let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| {
-        match (variant_subdir(basename), binary_path.parent()) {
+        match (
+            parsed_variant.and_then(Variant::package_subdir),
+            binary_path.parent(),
+        ) {
             (Some(sub), Some(parent)) => parent.join(sub).join(basename),
             _ => binary_path.to_path_buf(),
         }
@@ -206,7 +217,7 @@ pub fn install_active_binary(
         // fails to save compiled graphs and inference errors out (silent
         // CPU fallback isn't available — the EP fails the call). Default
         // to $XDG_CACHE_HOME/voxtype/migraphx, honoring any user override.
-        let is_migraphx = basename == "voxtype-onnx-migraphx";
+        let is_migraphx = parsed_variant == Some(Variant::OnnxMigraphx);
         let migraphx_env = if is_migraphx {
             "\
              : \"${ORT_MIGRAPHX_MODEL_CACHE_PATH:=${XDG_CACHE_HOME:-$HOME/.cache}/voxtype/migraphx}\"\n\
@@ -411,24 +422,32 @@ impl Variant {
     }
 
     /// True if this variant's binary was compiled with the feature for the
-    /// given engine. Whisper variants only support `whisper`; ONNX variants
-    /// support every ONNX-based engine the project ships (parakeet,
-    /// moonshine, sensevoice, paraformer, dolphin, omnilingual, cohere,
-    /// OpenVINO).
-    pub const fn supports_engine(self, engine: &str) -> bool {
+    /// given typed transcription engine. Whisper variants only support
+    /// `Whisper`; ONNX variants support every ONNX-based engine the project
+    /// ships.
+    pub const fn supports_transcription_engine(self, engine: TranscriptionEngine) -> bool {
         match self.family() {
-            EngineFamily::Whisper => matches_str(engine, "whisper"),
-            EngineFamily::Onnx => {
-                matches_str(engine, "parakeet")
-                    || matches_str(engine, "moonshine")
-                    || matches_str(engine, "sensevoice")
-                    || matches_str(engine, "paraformer")
-                    || matches_str(engine, "dolphin")
-                    || matches_str(engine, "omnilingual")
-                    || matches_str(engine, "cohere")
-                    || matches_str(engine, "openvino")
-            }
+            EngineFamily::Whisper => matches!(engine, TranscriptionEngine::Whisper),
+            EngineFamily::Onnx => matches!(
+                engine,
+                TranscriptionEngine::Parakeet
+                    | TranscriptionEngine::Moonshine
+                    | TranscriptionEngine::SenseVoice
+                    | TranscriptionEngine::Paraformer
+                    | TranscriptionEngine::Dolphin
+                    | TranscriptionEngine::Omnilingual
+                    | TranscriptionEngine::Cohere
+                    | TranscriptionEngine::OpenVino
+            ),
         }
+    }
+
+    /// String-name convenience wrapper over [`Self::supports_transcription_engine`].
+    pub fn supports_engine(self, engine: &str) -> bool {
+        engine
+            .parse::<TranscriptionEngine>()
+            .ok()
+            .is_some_and(|e| self.supports_transcription_engine(e))
     }
 
     /// Reverse lookup. Accepts current names plus legacy `voxtype-parakeet*`
@@ -457,45 +476,18 @@ impl Variant {
     }
 }
 
-/// `const fn` doesn't allow `&str == &str` directly, but byte comparison works.
-const fn matches_str(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Engines that at least one installed variant in the inventory can run.
 /// Used by the TUI to filter the engine cycle list so users can't pick an
 /// engine the active binary won't be able to load.
 pub fn installed_engines(inv: &Inventory) -> std::collections::HashSet<&'static str> {
-    const ALL_ENGINES: &[&str] = &[
-        "whisper",
-        "parakeet",
-        "moonshine",
-        "sensevoice",
-        "paraformer",
-        "dolphin",
-        "omnilingual",
-        "cohere",
-    ];
     let mut out = std::collections::HashSet::new();
     for status in &inv.variants {
         if !status.installed {
             continue;
         }
-        for &engine in ALL_ENGINES {
-            if status.variant.supports_engine(engine) {
-                out.insert(engine);
+        for engine in TranscriptionEngine::iter() {
+            if status.variant.supports_transcription_engine(engine) {
+                out.insert(engine.name());
             }
         }
     }
@@ -569,7 +561,7 @@ pub struct Gpus {
 #[derive(Debug, Clone, Serialize)]
 pub struct VariantStatus {
     pub variant: Variant,
-    pub binary_name: String,
+    pub binary_name: &'static str,
     pub installed: bool,
     pub runs_on_this_cpu: bool,
     /// True if the variant has no GPU requirement, or its required GPU vendor
@@ -816,7 +808,7 @@ pub fn variant_statuses(
         .iter()
         .map(|&v| VariantStatus {
             variant: v,
-            binary_name: v.binary_name().to_string(),
+            binary_name: v.binary_name(),
             installed: lib_dir.join(v.binary_name()).exists(),
             runs_on_this_cpu: variant_runs_on_cpu(v, cpu),
             gpu_available: variant_gpu_available(v, gpus),
@@ -1327,13 +1319,14 @@ mod tests {
         ] {
             let path = std::path::Path::new("/nonexistent/usr/lib/voxtype").join(variant);
             let basename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let parsed = Variant::from_binary_name(basename);
             assert!(
-                VARIANTS_NEEDING_WRAPPER.contains(&basename),
-                "variant {} should be in the wrapper list",
+                parsed.is_some_and(Variant::needs_wrapper),
+                "variant {} should need a wrapper",
                 variant
             );
             assert!(
-                variant_subdir(basename).is_some(),
+                parsed.and_then(Variant::package_subdir).is_some(),
                 "variant {} should have a subdir mapping",
                 variant
             );
@@ -1352,13 +1345,14 @@ mod tests {
             "voxtype-onnx-avx2",
             "voxtype-onnx-avx512",
         ] {
+            let parsed = Variant::from_binary_name(variant);
             assert!(
-                !VARIANTS_NEEDING_WRAPPER.contains(&variant),
+                !parsed.is_some_and(Variant::needs_wrapper),
                 "variant {} should NOT need a wrapper",
                 variant
             );
             assert!(
-                variant_subdir(variant).is_none(),
+                parsed.and_then(Variant::package_subdir).is_none(),
                 "variant {} should have no subdir mapping",
                 variant
             );
@@ -1379,16 +1373,25 @@ mod tests {
         ];
         for (basename, expected_sub) in cases {
             assert_eq!(
-                variant_subdir(basename),
+                Variant::from_binary_name(basename).and_then(Variant::package_subdir),
                 Some(expected_sub),
                 "basename {} should map to subdir {}",
                 basename,
                 expected_sub
             );
         }
-        assert_eq!(variant_subdir("voxtype-avx2"), None);
-        assert_eq!(variant_subdir("voxtype-vulkan"), None);
-        assert_eq!(variant_subdir(""), None);
+        assert_eq!(
+            Variant::from_binary_name("voxtype-avx2").and_then(Variant::package_subdir),
+            None
+        );
+        assert_eq!(
+            Variant::from_binary_name("voxtype-vulkan").and_then(Variant::package_subdir),
+            None
+        );
+        assert_eq!(
+            Variant::from_binary_name("").and_then(Variant::package_subdir),
+            None
+        );
     }
 
     #[test]

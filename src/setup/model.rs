@@ -6,8 +6,39 @@ use super::{print_failure, print_info, print_success, print_warning};
 use crate::config::{Config, OpenVinoConfig, TranscriptionEngine};
 use crate::transcribe::whisper::{get_model_filename, get_model_url};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Structured errors for model setup, validation, and downloads (`STR-04`).
+#[derive(Debug, thiserror::Error)]
+pub enum ModelSetupError {
+    #[error("Could not determine config path")]
+    ConfigPathUnavailable,
+    #[error("Model not installed: {model}")]
+    ModelNotInstalled { model: String },
+    #[error("--set does not support {engine} models")]
+    UnsupportedSetEngine { engine: &'static str },
+    #[error("Unknown {engine} model: {model}")]
+    UnknownModel { engine: &'static str, model: String },
+    #[error("Model directory does not exist: {path:?}")]
+    ModelDirMissing { path: PathBuf },
+    #[error("Incomplete {label}, missing: {missing}")]
+    IncompleteModel {
+        label: &'static str,
+        missing: String,
+    },
+    #[error("Missing required file: {file}")]
+    MissingRequiredFile { file: String },
+    #[error("the download is empty")]
+    DownloadEmpty,
+    #[error("incomplete download: got {actual} of {expected} bytes")]
+    IncompleteDownload { actual: u64, expected: u64 },
+    #[error(
+        "not a ggml model: expected magic {expected:02x?}, got {actual:02x?}. \
+         The server likely returned an error page instead of the model."
+    )]
+    InvalidGgmlMagic { expected: [u8; 4], actual: [u8; 4] },
+}
 
 /// Section-header tag rendered next to the engines whose ONNX graphs the
 /// MIGraphX 7.2 EP can't compile (Moonshine/SenseVoice/Paraformer/Dolphin/
@@ -2103,11 +2134,15 @@ pub(crate) fn validate_download(
         .map_err(|e| anyhow::anyhow!("could not stat the download: {}", e))?
         .len();
     if len == 0 {
-        anyhow::bail!("the download is empty");
+        return Err(ModelSetupError::DownloadEmpty.into());
     }
     if let Some(expected) = expected_len {
         if len != expected {
-            anyhow::bail!("incomplete download: got {} of {} bytes", len, expected);
+            return Err(ModelSetupError::IncompleteDownload {
+                actual: len,
+                expected,
+            }
+            .into());
         }
     }
 
@@ -2117,12 +2152,11 @@ pub(crate) fn validate_download(
             .and_then(|mut f| f.read_exact(&mut magic))
             .map_err(|e| anyhow::anyhow!("could not read the download: {}", e))?;
         if magic != GGML_MAGIC {
-            anyhow::bail!(
-                "not a ggml model: expected magic {:02x?}, got {:02x?}. \
-                 The server likely returned an error page instead of the model.",
-                GGML_MAGIC,
-                magic
-            );
+            return Err(ModelSetupError::InvalidGgmlMagic {
+                expected: GGML_MAGIC,
+                actual: magic,
+            }
+            .into());
         }
     }
     Ok(())
@@ -2320,7 +2354,10 @@ pub async fn set_model(model_name: &str, restart: bool) -> anyhow::Result<()> {
                     "\n  Run 'voxtype setup --download --model {}' to download it first.",
                     model_name
                 );
-                anyhow::bail!("Model not installed: {}", model_name);
+                return Err(ModelSetupError::ModelNotInstalled {
+                    model: model_name.to_string(),
+                }
+                .into());
             }
             // Writes engine = "parakeet" and [parakeet].model, and prints
             // its own success line naming both.
@@ -2336,7 +2373,7 @@ pub async fn set_model(model_name: &str, restart: bool) -> anyhow::Result<()> {
                 model_name
             );
             println!("  Or switch engines in the TUI: voxtype configure");
-            anyhow::bail!("--set does not support {} models", engine);
+            return Err(ModelSetupError::UnsupportedSetEngine { engine }.into());
         }
         SetModelRoute::Whisper => {
             let filename = get_model_filename(model_name);
@@ -2347,7 +2384,10 @@ pub async fn set_model(model_name: &str, restart: bool) -> anyhow::Result<()> {
                 print_failure(&format!("Model '{}' is not installed", model_name));
                 println!("\n  Run 'voxtype setup model' to download it first.");
                 println!("  Or 'voxtype setup model --list' to see installed models.");
-                anyhow::bail!("Model not installed: {}", model_name);
+                return Err(ModelSetupError::ModelNotInstalled {
+                    model: model_name.to_string(),
+                }
+                .into());
             }
 
             // Update the config
@@ -2462,7 +2502,7 @@ fn update_config_model(model_name: &str) -> anyhow::Result<()> {
             Ok(())
         }
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -2477,7 +2517,7 @@ pub fn set_model_config(model_name: &str) -> anyhow::Result<()> {
         // Silently succeed if config doesn't exist yet - setup will create it
         Ok(())
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -2539,7 +2579,10 @@ pub fn valid_parakeet_model_names() -> Vec<&'static str> {
 /// Validate that a Parakeet model directory has the required files
 pub fn validate_parakeet_model(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
-        anyhow::bail!("Model directory does not exist: {:?}", path);
+        return Err(ModelSetupError::ModelDirMissing {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
 
     // Two naming conventions in the wild:
@@ -2570,7 +2613,11 @@ pub fn validate_parakeet_model(path: &Path) -> anyhow::Result<()> {
         if !has_vocab {
             missing.push("vocab.txt");
         }
-        anyhow::bail!("Incomplete Parakeet model, missing: {}", missing.join(", "))
+        Err(ModelSetupError::IncompleteModel {
+            label: "Parakeet model",
+            missing: missing.join(", "),
+        }
+        .into())
     }
 }
 
@@ -2584,7 +2631,10 @@ pub fn download_parakeet_model(model_name: &str) -> anyhow::Result<()> {
     let model = PARAKEET_MODELS
         .iter()
         .find(|m| m.name == model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Parakeet model: {}", model_name))?;
+        .ok_or_else(|| ModelSetupError::UnknownModel {
+            engine: "Parakeet",
+            model: model_name.to_string(),
+        })?;
 
     let models_dir = Config::models_dir();
     download_artifact(model, &models_dir)?;
@@ -2609,7 +2659,7 @@ fn update_config_parakeet(model_name: &str) -> anyhow::Result<()> {
             Ok(())
         }
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -2623,7 +2673,7 @@ pub fn set_parakeet_config(model_name: &str) -> anyhow::Result<()> {
         }
         Ok(())
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -2714,7 +2764,10 @@ pub fn moonshine_dir_name(name: &str) -> Option<&'static str> {
 /// Validate that a Moonshine model directory has the required files
 pub fn validate_moonshine_model(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
-        anyhow::bail!("Model directory does not exist: {:?}", path);
+        return Err(ModelSetupError::ModelDirMissing {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
 
     let has_encoder = path.join("encoder_model.onnx").exists();
@@ -2734,10 +2787,11 @@ pub fn validate_moonshine_model(path: &Path) -> anyhow::Result<()> {
         if !has_tokenizer {
             missing.push("tokenizer.json");
         }
-        anyhow::bail!(
-            "Incomplete Moonshine model, missing: {}",
-            missing.join(", ")
-        )
+        Err(ModelSetupError::IncompleteModel {
+            label: "Moonshine model",
+            missing: missing.join(", "),
+        }
+        .into())
     }
 }
 
@@ -2747,8 +2801,10 @@ pub fn validate_moonshine_model(path: &Path) -> anyhow::Result<()> {
 /// after to guard against publisher errors that the sha256 check can't
 /// catch.
 pub fn download_moonshine_model(model_name: &str) -> anyhow::Result<()> {
-    let model = find_moonshine_model(model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Moonshine model: {}", model_name))?;
+    let model = find_moonshine_model(model_name).ok_or_else(|| ModelSetupError::UnknownModel {
+        engine: "Moonshine",
+        model: model_name.to_string(),
+    })?;
 
     let models_dir = Config::models_dir();
     download_artifact(model, &models_dir)?;
@@ -2793,7 +2849,10 @@ pub fn cohere_setup_model_names() -> Vec<&'static str> {
 /// files shared across all variants.
 pub fn validate_cohere_model(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
-        anyhow::bail!("Model directory does not exist: {:?}", path);
+        return Err(ModelSetupError::ModelDirMissing {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
     let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let variant = COHERE_MODELS.iter().find(|m| m.dir_name == dir_name);
@@ -2816,7 +2875,11 @@ pub fn validate_cohere_model(path: &Path) -> anyhow::Result<()> {
     if missing.is_empty() {
         Ok(())
     } else {
-        anyhow::bail!("Incomplete Cohere model, missing: {}", missing.join(", "))
+        Err(ModelSetupError::IncompleteModel {
+            label: "Cohere model",
+            missing: missing.join(", "),
+        }
+        .into())
     }
 }
 
@@ -2827,8 +2890,10 @@ pub fn validate_cohere_model(path: &Path) -> anyhow::Result<()> {
 /// the unified downloader takes over so users don't wonder why their
 /// disk is filling.
 pub fn download_cohere_model(model_name: &str) -> anyhow::Result<()> {
-    let model = find_cohere_model(model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Cohere model: {}", model_name))?;
+    let model = find_cohere_model(model_name).ok_or_else(|| ModelSetupError::UnknownModel {
+        engine: "Cohere",
+        model: model_name.to_string(),
+    })?;
     let models_dir = Config::models_dir();
     let model_path = models_dir.join(model.dir_name);
     println!(
@@ -2931,7 +2996,7 @@ fn update_config_cohere(model_name: &str) -> anyhow::Result<()> {
             Ok(())
         }
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -2952,7 +3017,7 @@ fn update_config_moonshine(model_name: &str) -> anyhow::Result<()> {
             Ok(())
         }
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -3096,7 +3161,10 @@ pub fn sensevoice_setup_model_names() -> Vec<&'static str> {
 /// Validate that a SenseVoice model directory has the required files
 pub fn validate_sensevoice_model(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
-        anyhow::bail!("Model directory does not exist: {:?}", path);
+        return Err(ModelSetupError::ModelDirMissing {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
 
     let has_model = path.join("model.int8.onnx").exists() || path.join("model.onnx").exists();
@@ -3112,10 +3180,11 @@ pub fn validate_sensevoice_model(path: &Path) -> anyhow::Result<()> {
         if !has_tokens {
             missing.push("tokens.txt");
         }
-        anyhow::bail!(
-            "Incomplete SenseVoice model, missing: {}",
-            missing.join(", ")
-        )
+        Err(ModelSetupError::IncompleteModel {
+            label: "SenseVoice model",
+            missing: missing.join(", "),
+        }
+        .into())
     }
 }
 
@@ -3124,8 +3193,10 @@ pub fn validate_sensevoice_model(path: &Path) -> anyhow::Result<()> {
 /// Routes through the unified R2 downloader; per-engine validator runs
 /// after to guard against publisher errors the sha256 check can't catch.
 pub fn download_sensevoice_model(model_name: &str) -> anyhow::Result<()> {
-    let model = find_sensevoice_model(model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown SenseVoice model: {}", model_name))?;
+    let model = find_sensevoice_model(model_name).ok_or_else(|| ModelSetupError::UnknownModel {
+        engine: "SenseVoice",
+        model: model_name.to_string(),
+    })?;
 
     let models_dir = Config::models_dir();
     download_artifact(model, &models_dir)?;
@@ -3150,7 +3221,7 @@ fn update_config_sensevoice(model_name: &str) -> anyhow::Result<()> {
             Ok(())
         }
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -3203,7 +3274,10 @@ pub fn list_installed_sensevoice() {
 /// Validate a CTC-based ONNX model directory (model.int8.onnx or model.onnx + tokens.txt)
 pub(crate) fn validate_onnx_ctc_model(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
-        anyhow::bail!("Model directory does not exist: {:?}", path);
+        return Err(ModelSetupError::ModelDirMissing {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
 
     let has_model = path.join("model.int8.onnx").exists() || path.join("model.onnx").exists();
@@ -3219,7 +3293,11 @@ pub(crate) fn validate_onnx_ctc_model(path: &Path) -> anyhow::Result<()> {
         if !has_tokens {
             missing.push("tokens.txt");
         }
-        anyhow::bail!("Incomplete model, missing: {}", missing.join(", "))
+        Err(ModelSetupError::IncompleteModel {
+            label: "model",
+            missing: missing.join(", "),
+        }
+        .into())
     }
 }
 
@@ -3248,8 +3326,10 @@ pub fn paraformer_setup_model_names() -> Vec<&'static str> {
 
 /// Download a Paraformer model by name (public API for run_setup).
 pub fn download_paraformer_model(model_name: &str) -> anyhow::Result<()> {
-    let model = find_paraformer_model(model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Paraformer model: {}", model_name))?;
+    let model = find_paraformer_model(model_name).ok_or_else(|| ModelSetupError::UnknownModel {
+        engine: "Paraformer",
+        model: model_name.to_string(),
+    })?;
     let models_dir = Config::models_dir();
     download_artifact(model, &models_dir)?;
     validate_onnx_ctc_model(&models_dir.join(model.dir_name))?;
@@ -3281,8 +3361,10 @@ pub fn dolphin_setup_model_names() -> Vec<&'static str> {
 
 /// Download a Dolphin model by name (public API for run_setup).
 pub fn download_dolphin_model(model_name: &str) -> anyhow::Result<()> {
-    let model = find_dolphin_model(model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Dolphin model: {}", model_name))?;
+    let model = find_dolphin_model(model_name).ok_or_else(|| ModelSetupError::UnknownModel {
+        engine: "Dolphin",
+        model: model_name.to_string(),
+    })?;
     let models_dir = Config::models_dir();
     download_artifact(model, &models_dir)?;
     validate_onnx_ctc_model(&models_dir.join(model.dir_name))?;
@@ -3312,8 +3394,11 @@ pub fn omnilingual_setup_model_names() -> Vec<&'static str> {
 
 /// Download an Omnilingual model by name (public API for run_setup).
 pub fn download_omnilingual_model(model_name: &str) -> anyhow::Result<()> {
-    let model = find_omnilingual_model(model_name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown Omnilingual model: {}", model_name))?;
+    let model =
+        find_omnilingual_model(model_name).ok_or_else(|| ModelSetupError::UnknownModel {
+            engine: "Omnilingual",
+            model: model_name.to_string(),
+        })?;
     let models_dir = Config::models_dir();
     download_artifact(model, &models_dir)?;
     validate_onnx_ctc_model(&models_dir.join(model.dir_name))?;
@@ -3332,7 +3417,7 @@ pub(crate) fn set_engine_model_config(engine: &str, model_name: &str) -> anyhow:
         }
         Ok(())
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -3401,7 +3486,7 @@ fn update_config_openvino(model_name: &str) -> anyhow::Result<()> {
         }
         Ok(())
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -3498,7 +3583,7 @@ fn update_config_engine(engine_name: &str, model_name: &str) -> anyhow::Result<(
             Ok(())
         }
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -3977,7 +4062,10 @@ pub fn openvino_dir_name(name: &str) -> Option<&'static str> {
 pub fn validate_openvino_model(path: &std::path::Path) -> anyhow::Result<()> {
     for file in OPENVINO_REQUIRED_MODEL_FILES {
         if !path.join(file).exists() {
-            anyhow::bail!("Missing required file: {}", file);
+            return Err(ModelSetupError::MissingRequiredFile {
+                file: file.to_string(),
+            }
+            .into());
         }
     }
     Ok(())
@@ -3996,7 +4084,7 @@ pub fn set_openvino_device(device: &str) -> anyhow::Result<()> {
         }
         Ok(())
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 
@@ -4010,7 +4098,7 @@ pub fn set_openvino_config(model_name: &str) -> anyhow::Result<()> {
         }
         Ok(())
     } else {
-        anyhow::bail!("Could not determine config path")
+        Err(ModelSetupError::ConfigPathUnavailable.into())
     }
 }
 

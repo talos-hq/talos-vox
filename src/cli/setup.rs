@@ -379,7 +379,7 @@ mod tests {
                 model,
                 ..
             }) => {
-                assert_eq!(progress_format, "json");
+                assert_eq!(progress_format, ProgressFormatArg::Json);
                 assert!(download);
                 assert_eq!(model.as_deref(), Some("tiny.en"));
             }
@@ -391,7 +391,8 @@ mod tests {
             Some(Commands::Setup {
                 progress_format, ..
             }) => assert_eq!(
-                progress_format, "human",
+                progress_format,
+                ProgressFormatArg::Human,
                 "human output must stay the default"
             ),
             _ => panic!("Expected Setup command"),
