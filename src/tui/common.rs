@@ -184,93 +184,6 @@ fn prev_word_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crossterm::event::{KeyEventKind, KeyEventState};
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent {
-            code,
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
-    }
-
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent {
-            code: KeyCode::Char(c),
-            modifiers: KeyModifiers::CONTROL,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
-    }
-
-    #[test]
-    fn typing_appends_to_buffer() {
-        let mut input = TextInput::new("");
-        input.handle_key(key(KeyCode::Char('h')));
-        input.handle_key(key(KeyCode::Char('i')));
-        assert_eq!(input.buffer(), "hi");
-    }
-
-    #[test]
-    fn backspace_deletes_prev_char() {
-        let mut input = TextInput::new("hello");
-        assert_eq!(
-            input.handle_key(key(KeyCode::Backspace)),
-            TextInputResult::Continue
-        );
-        assert_eq!(input.buffer(), "hell");
-    }
-
-    #[test]
-    fn left_then_insert_inserts_mid_string() {
-        let mut input = TextInput::new("ac");
-        input.handle_key(key(KeyCode::Left));
-        input.handle_key(key(KeyCode::Char('b')));
-        assert_eq!(input.buffer(), "abc");
-    }
-
-    #[test]
-    fn enter_signals_commit() {
-        let mut input = TextInput::new("done");
-        assert_eq!(
-            input.handle_key(key(KeyCode::Enter)),
-            TextInputResult::Commit
-        );
-    }
-
-    #[test]
-    fn esc_signals_cancel() {
-        let mut input = TextInput::new("x");
-        assert_eq!(input.handle_key(key(KeyCode::Esc)), TextInputResult::Cancel);
-    }
-
-    #[test]
-    fn ctrl_u_clears() {
-        let mut input = TextInput::new("hello");
-        input.handle_key(ctrl('u'));
-        assert_eq!(input.buffer(), "");
-    }
-
-    #[test]
-    fn ctrl_w_deletes_prev_word() {
-        let mut input = TextInput::new("hello world");
-        input.handle_key(ctrl('w'));
-        assert_eq!(input.buffer(), "hello ");
-    }
-
-    #[test]
-    fn changed_tracks_buffer_vs_original() {
-        let mut input = TextInput::new("abc");
-        assert!(!input.changed());
-        input.handle_key(key(KeyCode::Char('d')));
-        assert!(input.changed());
-    }
-}
-
 fn split_at_cursor(s: &str, idx: usize) -> (String, String, String) {
     if idx >= s.len() {
         return (s.to_string(), String::new(), String::new());
@@ -468,4 +381,91 @@ fn render_guidance_panel(f: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn typing_appends_to_buffer() {
+        let mut input = TextInput::new("");
+        input.handle_key(key(KeyCode::Char('h')));
+        input.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(input.buffer(), "hi");
+    }
+
+    #[test]
+    fn backspace_deletes_prev_char() {
+        let mut input = TextInput::new("hello");
+        assert_eq!(
+            input.handle_key(key(KeyCode::Backspace)),
+            TextInputResult::Continue
+        );
+        assert_eq!(input.buffer(), "hell");
+    }
+
+    #[test]
+    fn left_then_insert_inserts_mid_string() {
+        let mut input = TextInput::new("ac");
+        input.handle_key(key(KeyCode::Left));
+        input.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(input.buffer(), "abc");
+    }
+
+    #[test]
+    fn enter_signals_commit() {
+        let mut input = TextInput::new("done");
+        assert_eq!(
+            input.handle_key(key(KeyCode::Enter)),
+            TextInputResult::Commit
+        );
+    }
+
+    #[test]
+    fn esc_signals_cancel() {
+        let mut input = TextInput::new("x");
+        assert_eq!(input.handle_key(key(KeyCode::Esc)), TextInputResult::Cancel);
+    }
+
+    #[test]
+    fn ctrl_u_clears() {
+        let mut input = TextInput::new("hello");
+        input.handle_key(ctrl('u'));
+        assert_eq!(input.buffer(), "");
+    }
+
+    #[test]
+    fn ctrl_w_deletes_prev_word() {
+        let mut input = TextInput::new("hello world");
+        input.handle_key(ctrl('w'));
+        assert_eq!(input.buffer(), "hello ");
+    }
+
+    #[test]
+    fn changed_tracks_buffer_vs_original() {
+        let mut input = TextInput::new("abc");
+        assert!(!input.changed());
+        input.handle_key(key(KeyCode::Char('d')));
+        assert!(input.changed());
+    }
 }
