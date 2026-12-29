@@ -13,6 +13,7 @@
 use super::session::{detect, DisplaySession};
 use super::TextOutput;
 use crate::config::OutputDriver;
+use crate::env::{CommandEnvExt, EnvKey};
 use crate::error::OutputError;
 use crate::output::find_ydotool_socket;
 use crate::output::xclip::copy_to_x11_clipboard;
@@ -461,7 +462,7 @@ impl PasteOutput {
     async fn restore_clipboard_content_static(
         content: &ClipboardContent,
     ) -> Result<(), OutputError> {
-        if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        if EnvKey::WaylandDisplay.is_set() {
             match Self::restore_clipboard_wl_copy_static(content).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -604,7 +605,7 @@ impl PasteOutput {
     /// Read current clipboard content using wl-paste (Wayland) or xclip (X11 fallback)
     async fn read_clipboard(&self) -> Result<Option<ClipboardContent>, OutputError> {
         // Try wl-paste first (Wayland)
-        if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        if EnvKey::WaylandDisplay.is_set() {
             match self.read_clipboard_wl_paste().await {
                 Ok(content) => return Ok(content),
                 Err(e) => {
@@ -687,7 +688,7 @@ impl PasteOutput {
     /// Read clipboard using xclip (X11 fallback)
     async fn read_clipboard_xclip(&self) -> Result<Option<ClipboardContent>, OutputError> {
         // Check if DISPLAY is set (X11 environment)
-        if std::env::var("DISPLAY").is_err() {
+        if !EnvKey::Display.is_set() {
             return Ok(None);
         }
 
@@ -750,14 +751,14 @@ impl PasteOutput {
     /// Fast in-process PATH lookup so every paste does not fork `which`
     /// subprocesses between window recall and keystroke injection.
     fn binary_in_path(name: &str) -> bool {
-        let Some(paths) = std::env::var_os("PATH") else {
+        let Some(paths) = EnvKey::Path.get_os() else {
             return false;
         };
         std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
     }
 
     async fn is_wtype_available(&self) -> bool {
-        Self::binary_in_path("wtype") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        Self::binary_in_path("wtype") && EnvKey::WaylandDisplay.is_set()
     }
 
     /// Check if eitype is available
@@ -848,7 +849,7 @@ impl PasteOutput {
 
         let mut cmd = Command::new("ydotool");
         if let Some(socket) = find_ydotool_socket() {
-            cmd.env("YDOTOOL_SOCKET", socket);
+            cmd.env_key(EnvKey::YdotoolSocket, socket);
         }
         cmd.arg("key").arg("-d").arg(key_delay_ms.to_string());
 
@@ -964,7 +965,7 @@ impl PasteOutput {
                 OutputDriver::Ydotool => {
                     let mut cmd = Command::new("ydotool");
                     if let Some(socket) = find_ydotool_socket() {
-                        cmd.env("YDOTOOL_SOCKET", socket);
+                        cmd.env_key(EnvKey::YdotoolSocket, socket);
                     }
                     cmd.args(["key", "28:1", "28:0"])
                         .stdout(Stdio::null())

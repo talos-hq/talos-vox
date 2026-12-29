@@ -78,6 +78,7 @@ pub mod cpu;
 pub mod daemon;
 pub mod daemon_status;
 pub mod eager;
+pub mod env;
 pub mod error;
 pub mod history;
 #[cfg(target_os = "linux")]
@@ -114,8 +115,9 @@ pub mod tui;
 pub mod vad;
 
 pub use cli::{
-    Cli, Commands, CompositorType, ConfigAction, HistoryAction, InfoAction, MeetingAction,
-    OutputModeOverride, RecordAction, SetupAction,
+    Cli, Commands, CompositorType, ConfigAction, FileModeArg, FocusMethodArg, HistoryAction,
+    InfoAction, MeetingAction, OutputModeOverride, ProgressFormatArg, RecordAction, SetupAction,
+    VadBackendArg, WhisperModeArg,
 };
 pub use config::Config;
 pub use daemon::Daemon;

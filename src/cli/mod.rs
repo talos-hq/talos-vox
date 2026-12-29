@@ -7,6 +7,7 @@
 
 mod commands;
 mod config;
+mod enums;
 mod history;
 mod info;
 mod meeting;
@@ -16,6 +17,7 @@ mod setup;
 
 pub use commands::Commands;
 pub use config::ConfigAction;
+pub use enums::{FileModeArg, FocusMethodArg, ProgressFormatArg, VadBackendArg, WhisperModeArg};
 pub use history::HistoryAction;
 pub use info::InfoAction;
 pub use meeting::MeetingAction;

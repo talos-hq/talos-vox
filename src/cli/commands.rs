@@ -1,9 +1,11 @@
 //! Top-level subcommand enum.
 
-use clap::builder::PossibleValuesParser;
 use clap::Subcommand;
 
-use super::{ConfigAction, HistoryAction, InfoAction, MeetingAction, RecordAction, SetupAction};
+use super::{
+    ConfigAction, HistoryAction, InfoAction, MeetingAction, ProgressFormatArg, RecordAction,
+    SetupAction,
+};
 
 #[derive(Subcommand)]
 pub enum Commands {
@@ -101,12 +103,12 @@ pub enum Commands {
         /// alongside.
         #[arg(
             long,
+            value_enum,
             value_name = "FORMAT",
-            default_value = "human",
-            value_parser = PossibleValuesParser::new(super::PROGRESS_FORMATS),
+            default_value_t = ProgressFormatArg::Human,
             env = "VOXTYPE_PROGRESS_FORMAT",
         )]
-        progress_format: String,
+        progress_format: ProgressFormatArg,
     },
 
     /// Show or modify configuration

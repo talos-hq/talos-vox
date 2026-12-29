@@ -3,6 +3,7 @@
 //! window and UI element the mouse is hovering over.
 
 use crate::config::OutputDriver;
+use crate::env::{CommandEnvExt, EnvKey};
 use crate::output::session::DisplaySession;
 
 /// Mouse-click backends available on Linux.
@@ -255,7 +256,7 @@ async fn click_ydotool() -> Result<(), String> {
     };
 
     let output = Command::new("ydotool")
-        .env("YDOTOOL_SOCKET", &socket)
+        .env_key(EnvKey::YdotoolSocket, &socket)
         .args(["click", "0xC0"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -284,7 +285,7 @@ async fn click_dotool() -> Result<(), String> {
     let pipe = crate::output::dotool::DotoolOutput::live_daemon_pipe_path();
     let (binary, mut cmd) = if let Some(ref pipe_path) = pipe {
         let mut c = Command::new("dotoolc");
-        c.env("DOTOOL_PIPE", pipe_path);
+        c.env_key(EnvKey::DotoolPipe, pipe_path);
         ("dotoolc", c)
     } else {
         ("dotool", Command::new("dotool"))
@@ -544,7 +545,7 @@ pub async fn activate_window_under_pointer() -> Result<ActivateOutcome, String> 
 
 #[cfg(target_os = "linux")]
 async fn activate_linux() -> Result<ActivateOutcome, String> {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+    if EnvKey::HyprlandInstanceSignature.is_set() {
         return activate_hyprland().await;
     }
     match activate_kwin().await {
@@ -605,7 +606,8 @@ async fn activate_kwin() -> Result<(), KwinError> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+    let dir = EnvKey::XdgRuntimeDir
+        .get_os()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let path = dir.join(format!("{plugin}.js"));
@@ -1169,7 +1171,7 @@ pub async fn run_focus_recall_hook(command: &str, target: &FocusTarget) -> Resul
     let mut cmd = shell_command(command);
     apply_target_env(&mut cmd, target);
     if let Some(sub) = target.subtarget.as_deref() {
-        cmd.env("VOXTYPE_SUBTARGET", sub);
+        cmd.env_key(EnvKey::VoxtypeSubtarget, sub);
     }
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(4),
@@ -1209,25 +1211,25 @@ fn shell_command(command: &str) -> tokio::process::Command {
 }
 
 fn apply_target_env(cmd: &mut tokio::process::Command, target: &FocusTarget) {
-    cmd.env("VOXTYPE_TARGET_ID", target.id_string());
-    cmd.env(
-        "VOXTYPE_TARGET_PID",
+    cmd.env_key(EnvKey::VoxtypeTargetId, target.id_string());
+    cmd.env_key(
+        EnvKey::VoxtypeTargetPid,
         target.pid.map(|p| p.to_string()).unwrap_or_default(),
     );
-    cmd.env(
-        "VOXTYPE_TARGET_CLASS",
+    cmd.env_key(
+        EnvKey::VoxtypeTargetClass,
         target.resource_class.as_deref().unwrap_or(""),
     );
-    cmd.env(
-        "VOXTYPE_TARGET_TITLE",
+    cmd.env_key(
+        EnvKey::VoxtypeTargetTitle,
         target.title.as_deref().unwrap_or(""),
     );
-    cmd.env(
-        "VOXTYPE_TARGET_REL_X",
+    cmd.env_key(
+        EnvKey::VoxtypeTargetRelX,
         target.rel_x.map(|v| format!("{v}")).unwrap_or_default(),
     );
-    cmd.env(
-        "VOXTYPE_TARGET_REL_Y",
+    cmd.env_key(
+        EnvKey::VoxtypeTargetRelY,
         target.rel_y.map(|v| format!("{v}")).unwrap_or_default(),
     );
 }
@@ -1380,7 +1382,8 @@ mod kwin_bridge {
         let (tx, rx) = oneshot::channel();
         bridge.pending.lock().unwrap().insert(token.clone(), tx);
 
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        let dir = crate::env::EnvKey::XdgRuntimeDir
+            .get_os()
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let path = dir.join(format!("{plugin}.js"));
@@ -1456,7 +1459,7 @@ mod kwin_bridge {
 
 #[cfg(target_os = "linux")]
 async fn capture_linux() -> Result<CaptureOutcome, String> {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+    if EnvKey::HyprlandInstanceSignature.is_set() {
         return capture_hyprland().await;
     }
     match kwin_bridge::capture_and_activate_kwin().await {

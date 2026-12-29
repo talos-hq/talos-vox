@@ -19,15 +19,79 @@ use super::common::{
     self, FeedbackLevel as CommonFeedback, FormRowSpec, TextInput, TextInputResult,
 };
 use super::config_editor::{ConfigEditor, EditorError};
-use crate::config::TranscriptionEngine;
+use crate::config::{ParakeetModelType, TranscriptionEngine, WhisperMode};
 use crate::model_catalog::{default_model, installed_models_for, model_catalog};
 use crate::setup::binary::{self, EngineFamily, InstallKind, Variant};
 use crate::setup::model;
 use strum::IntoEnumIterator;
 
+/// Closed-set OpenVINO target inference device (`STR-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenVinoDevice {
+    #[default]
+    Npu,
+    Gpu,
+    Cpu,
+    Auto,
+}
+
+impl OpenVinoDevice {
+    const ALL: &'static [Self] = &[Self::Npu, Self::Gpu, Self::Cpu, Self::Auto];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Npu => "NPU",
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+            Self::Auto => "AUTO",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "NPU" => Self::Npu,
+            "GPU" => Self::Gpu,
+            "CPU" => Self::Cpu,
+            "AUTO" => Self::Auto,
+            _ => Self::Npu,
+        }
+    }
+}
+
+fn whisper_mode_str(mode: WhisperMode) -> &'static str {
+    match mode {
+        WhisperMode::Local => "local",
+        WhisperMode::Remote => "remote",
+        WhisperMode::Cli => "cli",
+    }
+}
+
+fn parse_whisper_mode(raw: &str) -> WhisperMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "remote" => WhisperMode::Remote,
+        "cli" => WhisperMode::Cli,
+        _ => WhisperMode::Local,
+    }
+}
+
+fn parakeet_model_type_str(ty: ParakeetModelType) -> &'static str {
+    match ty {
+        ParakeetModelType::Tdt => "tdt",
+        ParakeetModelType::Ctc => "ctc",
+    }
+}
+
+fn parse_parakeet_model_type(raw: &str) -> Option<ParakeetModelType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tdt" => Some(ParakeetModelType::Tdt),
+        "ctc" => Some(ParakeetModelType::Ctc),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineState {
-    pub engine: String,
+    pub engine: TranscriptionEngine,
     pub fields: AllFields,
     pub cursor: usize,
     pub feedback: Option<Feedback>,
@@ -55,7 +119,7 @@ pub struct TextEdit {
 pub struct AllFields {
     // Whisper
     pub w_model: String,
-    pub w_mode: String,
+    pub w_mode: WhisperMode,
     pub w_language: String,
     pub w_translate: bool,
     pub w_threads: Option<i64>,
@@ -70,7 +134,7 @@ pub struct AllFields {
 
     // Parakeet
     pub pk_model: String,
-    pub pk_model_type: Option<String>, // "tdt", "ctc", or None for auto-detect
+    pub pk_model_type: Option<ParakeetModelType>, // Tdt, Ctc, or None for auto-detect
     pub pk_on_demand_loading: bool,
     /// True if the [parakeet] table existed in the config at load time. We
     /// only write back to it on save if either this is true or parakeet is
@@ -120,7 +184,7 @@ pub struct AllFields {
 
     // OpenVINO GenAI Whisper (Intel NPU/GPU/CPU)
     pub ov_model: String,
-    pub ov_device: String,
+    pub ov_device: OpenVinoDevice,
     pub ov_language: String,
     pub ov_threads: Option<i64>,
     pub ov_on_demand_loading: bool,
@@ -210,22 +274,24 @@ const CO_LANG_CHOICES: &[&str] = &[
     "ar", "de", "en", "es", "fr", "hi", "it", "ja", "ko", "nl", "pt", "ru", "tr", "zh",
 ];
 
-const MODE_CHOICES: &[&str] = &["local", "remote", "cli"];
+const MODE_CHOICES: &[WhisperMode] = &[WhisperMode::Local, WhisperMode::Remote, WhisperMode::Cli];
 const LANG_CHOICES: &[&str] = &[
     "auto", "en", "fr", "de", "it", "es", "pt", "nl", "pl", "zh", "ja", "ko", "ru", "ar",
 ];
 const SV_LANG_CHOICES: &[&str] = &["auto", "zh", "en", "ja", "ko", "yue"];
-const PARAKEET_MODEL_TYPES: &[Option<&str>] = &[None, Some("tdt"), Some("ctc")];
-/// Inference device OpenVINO GenAI tries first; falls back to CPU if the
-/// requested device fails to initialize (see `OpenVinoTranscriber::new`).
-/// AUTO is a real OpenVINO device value too (see `installation_guidance`'s
-/// own AUTO arm) — included here so it's reachable from the picker.
-const OV_DEVICE_CHOICES: &[&str] = &["NPU", "GPU", "CPU", "AUTO"];
+const PARAKEET_MODEL_TYPES: &[Option<ParakeetModelType>] = &[
+    None,
+    Some(ParakeetModelType::Tdt),
+    Some(ParakeetModelType::Ctc),
+];
 
-fn rows_for_engine_with_mode(engine: &str, whisper_mode: &str) -> Vec<FieldId> {
+fn rows_for_engine_with_mode(
+    engine: TranscriptionEngine,
+    whisper_mode: WhisperMode,
+) -> Vec<FieldId> {
     let mut rows = vec![FieldId::Engine];
     match engine {
-        "whisper" => {
+        TranscriptionEngine::Whisper => {
             rows.extend_from_slice(&[
                 FieldId::WModel,
                 FieldId::WMode,
@@ -237,7 +303,7 @@ fn rows_for_engine_with_mode(engine: &str, whisper_mode: &str) -> Vec<FieldId> {
                 FieldId::WOnDemandLoading,
                 FieldId::WGpuIsolation,
             ]);
-            if whisper_mode == "remote" {
+            if whisper_mode == WhisperMode::Remote {
                 rows.extend_from_slice(&[
                     FieldId::WRemoteEndpoint,
                     FieldId::WRemoteApiKey,
@@ -245,53 +311,53 @@ fn rows_for_engine_with_mode(engine: &str, whisper_mode: &str) -> Vec<FieldId> {
                 ]);
             }
         }
-        "parakeet" => rows.extend_from_slice(&[
+        TranscriptionEngine::Parakeet => rows.extend_from_slice(&[
             FieldId::PkModel,
             FieldId::PkModelType,
             FieldId::PkOnDemandLoading,
         ]),
-        "moonshine" => rows.extend_from_slice(&[
+        TranscriptionEngine::Moonshine => rows.extend_from_slice(&[
             FieldId::MnModel,
             FieldId::MnQuantized,
             FieldId::MnThreads,
             FieldId::MnOnDemandLoading,
         ]),
-        "sensevoice" => rows.extend_from_slice(&[
+        TranscriptionEngine::SenseVoice => rows.extend_from_slice(&[
             FieldId::SvModel,
             FieldId::SvLanguage,
             FieldId::SvUseItn,
             FieldId::SvThreads,
             FieldId::SvOnDemandLoading,
         ]),
-        "paraformer" => rows.extend_from_slice(&[
+        TranscriptionEngine::Paraformer => rows.extend_from_slice(&[
             FieldId::PfModel,
             FieldId::PfThreads,
             FieldId::PfOnDemandLoading,
         ]),
-        "dolphin" => rows.extend_from_slice(&[
+        TranscriptionEngine::Dolphin => rows.extend_from_slice(&[
             FieldId::DolModel,
             FieldId::DolThreads,
             FieldId::DolOnDemandLoading,
         ]),
-        "omnilingual" => rows.extend_from_slice(&[
+        TranscriptionEngine::Omnilingual => rows.extend_from_slice(&[
             FieldId::OmModel,
             FieldId::OmThreads,
             FieldId::OmOnDemandLoading,
         ]),
-        "cohere" => rows.extend_from_slice(&[
+        TranscriptionEngine::Cohere => rows.extend_from_slice(&[
             FieldId::CoModel,
             FieldId::CoLanguage,
             FieldId::CoThreads,
             FieldId::CoOnDemandLoading,
         ]),
-        "openvino" => rows.extend_from_slice(&[
+        TranscriptionEngine::OpenVino => rows.extend_from_slice(&[
             FieldId::OvModel,
             FieldId::OvDevice,
             FieldId::OvLanguage,
             FieldId::OvThreads,
             FieldId::OvOnDemandLoading,
         ]),
-        _ => {}
+        TranscriptionEngine::Soniox => {}
     }
     rows
 }
@@ -301,7 +367,8 @@ impl EngineState {
         let ed = ConfigEditor::load()?;
         let engine = ed
             .get_string("", "engine")
-            .unwrap_or_else(|| "whisper".to_string());
+            .and_then(|s| s.parse::<TranscriptionEngine>().ok())
+            .unwrap_or(TranscriptionEngine::Whisper);
         let fields = AllFields {
             // Whisper
             w_model: ed
@@ -309,7 +376,8 @@ impl EngineState {
                 .unwrap_or_else(|| default_model("whisper").to_string()),
             w_mode: ed
                 .get_string("whisper", "mode")
-                .unwrap_or_else(|| "local".to_string()),
+                .map(|s| parse_whisper_mode(&s))
+                .unwrap_or(WhisperMode::Local),
             w_language: ed
                 .get_string("whisper", "language")
                 .unwrap_or_else(|| "auto".to_string()),
@@ -327,7 +395,9 @@ impl EngineState {
             pk_model: ed
                 .get_string("parakeet", "model")
                 .unwrap_or_else(|| default_model("parakeet").to_string()),
-            pk_model_type: ed.get_string("parakeet", "model_type"),
+            pk_model_type: ed
+                .get_string("parakeet", "model_type")
+                .and_then(|s| parse_parakeet_model_type(&s)),
             pk_on_demand_loading: ed
                 .get_bool("parakeet", "on_demand_loading")
                 .unwrap_or(false),
@@ -403,7 +473,8 @@ impl EngineState {
                 .unwrap_or_else(|| default_model("openvino").to_string()),
             ov_device: ed
                 .get_string("openvino", "device")
-                .unwrap_or_else(|| "NPU".to_string()),
+                .map(|s| OpenVinoDevice::parse(&s))
+                .unwrap_or(OpenVinoDevice::Npu),
             ov_language: ed
                 .get_string("openvino", "language")
                 .unwrap_or_else(|| "en".to_string()),
@@ -427,10 +498,10 @@ impl EngineState {
         Ok(state)
     }
 
-    /// Required binary family for an engine name. Whisper needs a Whisper
+    /// Required binary family for an engine. Whisper needs a Whisper
     /// binary; everything ONNX-based needs an ONNX binary.
-    fn required_family(engine: &str) -> EngineFamily {
-        if engine == "whisper" {
+    fn required_family(engine: TranscriptionEngine) -> EngineFamily {
+        if engine == TranscriptionEngine::Whisper {
             EngineFamily::Whisper
         } else {
             EngineFamily::Onnx
@@ -450,7 +521,7 @@ impl EngineState {
         // entirely separate Intel runtime, not an ONNX execution provider),
         // so there's no variant to switch to. It's purely a source-build
         // Cargo feature; just check whether the running binary has it.
-        if self.engine == "openvino" {
+        if self.engine == TranscriptionEngine::OpenVino {
             if !inv.compiled_features.contains(&"openvino") {
                 self.binary_switch_blocked = Some(
                     "OpenVINO isn't available in prebuilt voxtype binaries. \
@@ -464,10 +535,10 @@ impl EngineState {
             // Source builds can't be hot-swapped; whether the running binary
             // supports the chosen engine depends on its compiled features.
             // Best we can do is flag it.
-            let supported = match self.engine.as_str() {
-                "whisper" => true,
-                "parakeet" => inv.compiled_features.contains(&"parakeet"),
-                _ => inv.compiled_features.contains(&self.engine.as_str()),
+            let supported = match self.engine {
+                TranscriptionEngine::Whisper => true,
+                TranscriptionEngine::Parakeet => inv.compiled_features.contains(&"parakeet"),
+                other => inv.compiled_features.contains(&other.name()),
             };
             if !supported {
                 self.binary_switch_blocked = Some(
@@ -478,7 +549,7 @@ impl EngineState {
             return;
         }
 
-        let needed = Self::required_family(&self.engine);
+        let needed = Self::required_family(self.engine);
         let current_family = inv.active_variant.map(|v| v.family());
         if current_family == Some(needed) {
             return; // already matches
@@ -532,13 +603,13 @@ impl EngineState {
         };
 
         // Active engine at root.
-        ed.set_string("", "engine", &self.engine);
+        ed.set_string("", "engine", self.engine.name());
 
         let f = &self.fields;
 
         // Whisper — always written; voxtype assumes a Whisper config exists.
         ed.set_string("whisper", "model", &f.w_model);
-        ed.set_string("whisper", "mode", &f.w_mode);
+        ed.set_string("whisper", "mode", whisper_mode_str(f.w_mode));
         ed.set_string("whisper", "language", &f.w_language);
         ed.set_bool("whisper", "translate", f.w_translate);
         match f.w_threads {
@@ -569,17 +640,17 @@ impl EngineState {
         // is making it the active engine. Now that the user can edit model
         // here directly, the model field is always written when we touch the
         // table.
-        if self.engine == "parakeet" || f.pk_section_existed {
+        if self.engine == TranscriptionEngine::Parakeet || f.pk_section_existed {
             ed.set_string("parakeet", "model", &f.pk_model);
-            match &f.pk_model_type {
-                Some(m) => ed.set_string("parakeet", "model_type", m),
+            match f.pk_model_type {
+                Some(m) => ed.set_string("parakeet", "model_type", parakeet_model_type_str(m)),
                 None => ed.unset("parakeet", "model_type"),
             }
             ed.set_bool("parakeet", "on_demand_loading", f.pk_on_demand_loading);
         }
 
         // Moonshine
-        if self.engine == "moonshine" || f.mn_section_existed {
+        if self.engine == TranscriptionEngine::Moonshine || f.mn_section_existed {
             ed.set_string("moonshine", "model", &f.mn_model);
             ed.set_bool("moonshine", "quantized", f.mn_quantized);
             match f.mn_threads {
@@ -590,7 +661,7 @@ impl EngineState {
         }
 
         // SenseVoice
-        if self.engine == "sensevoice" || f.sv_section_existed {
+        if self.engine == TranscriptionEngine::SenseVoice || f.sv_section_existed {
             ed.set_string("sensevoice", "model", &f.sv_model);
             ed.set_string("sensevoice", "language", &f.sv_language);
             ed.set_bool("sensevoice", "use_itn", f.sv_use_itn);
@@ -602,7 +673,7 @@ impl EngineState {
         }
 
         // Paraformer
-        if self.engine == "paraformer" || f.pf_section_existed {
+        if self.engine == TranscriptionEngine::Paraformer || f.pf_section_existed {
             ed.set_string("paraformer", "model", &f.pf_model);
             match f.pf_threads {
                 Some(n) => ed.set_int("paraformer", "threads", n),
@@ -612,7 +683,7 @@ impl EngineState {
         }
 
         // Dolphin
-        if self.engine == "dolphin" || f.dol_section_existed {
+        if self.engine == TranscriptionEngine::Dolphin || f.dol_section_existed {
             ed.set_string("dolphin", "model", &f.dol_model);
             match f.dol_threads {
                 Some(n) => ed.set_int("dolphin", "threads", n),
@@ -622,7 +693,7 @@ impl EngineState {
         }
 
         // Omnilingual
-        if self.engine == "omnilingual" || f.om_section_existed {
+        if self.engine == TranscriptionEngine::Omnilingual || f.om_section_existed {
             ed.set_string("omnilingual", "model", &f.om_model);
             match f.om_threads {
                 Some(n) => ed.set_int("omnilingual", "threads", n),
@@ -632,7 +703,7 @@ impl EngineState {
         }
 
         // Cohere
-        if self.engine == "cohere" || f.co_section_existed {
+        if self.engine == TranscriptionEngine::Cohere || f.co_section_existed {
             ed.set_string("cohere", "model", &f.co_model);
             ed.set_string("cohere", "language", &f.co_language);
             match f.co_threads {
@@ -643,9 +714,9 @@ impl EngineState {
         }
 
         // OpenVINO
-        if self.engine == "openvino" || f.ov_section_existed {
+        if self.engine == TranscriptionEngine::OpenVino || f.ov_section_existed {
             ed.set_string("openvino", "model", &f.ov_model);
-            ed.set_string("openvino", "device", &f.ov_device);
+            ed.set_string("openvino", "device", f.ov_device.as_str());
             ed.set_string("openvino", "language", &f.ov_language);
             match f.ov_threads {
                 Some(n) => ed.set_int("openvino", "threads", n),
@@ -658,21 +729,21 @@ impl EngineState {
             Ok(()) => {
                 self.dirty_since_load = false;
                 let pending_switch = self.pending_variant_switch.take();
-                let active_model = active_model_for_engine(&self.engine, &self.fields);
+                let active_model = active_model_for_engine(self.engine, &self.fields);
                 let download_needed = active_model
                     .as_deref()
-                    .map(|m| !model_present_on_disk(&self.engine, m))
+                    .map(|m| !model_present_on_disk(self.engine.name(), m))
                     .unwrap_or(false);
 
                 let next_action = match (pending_switch, download_needed, active_model.clone()) {
                     (Some(v), true, Some(model)) => Action::SwitchVariantAndDownload {
                         variant: v,
-                        engine: self.engine.clone(),
+                        engine: self.engine.name().to_string(),
                         model,
                     },
                     (Some(v), false, _) => Action::SwitchVariant(v),
                     (None, true, Some(model)) => Action::DownloadModel {
-                        engine: self.engine.clone(),
+                        engine: self.engine.name().to_string(),
                         model,
                     },
                     _ => Action::None,
@@ -743,7 +814,7 @@ impl EngineState {
     /// Visible rows for the current engine. Whisper has extra rows when
     /// running in remote mode; everything else is constant per engine.
     fn rows(&self) -> Vec<FieldId> {
-        rows_for_engine_with_mode(&self.engine, &self.fields.w_mode)
+        rows_for_engine_with_mode(self.engine, self.fields.w_mode)
     }
 
     fn current_field(&self) -> FieldId {
@@ -811,9 +882,8 @@ impl EngineState {
                 // matching feature; on a source build it means the running
                 // binary was compiled with that feature flag.
                 let installed = installed_engine_choices();
-                let filtered: Vec<&'static str> = TranscriptionEngine::iter()
-                    .map(|e| e.name())
-                    .filter(|e| installed.contains(e))
+                let filtered: Vec<TranscriptionEngine> = TranscriptionEngine::iter()
+                    .filter(|e| installed.contains(e.name()))
                     .collect();
                 if filtered.is_empty() {
                     // Nothing to cycle through; leave the engine unchanged.
@@ -825,13 +895,13 @@ impl EngineState {
                     .map(|i| i as i32)
                     .unwrap_or(0);
                 let n = (idx + delta).rem_euclid(filtered.len() as i32);
-                self.engine = filtered[n as usize].to_string();
+                self.engine = filtered[n as usize];
                 let max = self.rows().len().saturating_sub(1);
                 self.cursor = self.cursor.min(max);
                 self.refresh_binary_match();
             }
             FieldId::WModel => f.w_model = cycle_model("whisper", &f.w_model, delta),
-            FieldId::WMode => f.w_mode = cycle_str(MODE_CHOICES, &f.w_mode, delta),
+            FieldId::WMode => f.w_mode = cycle_copy(MODE_CHOICES, f.w_mode, delta),
             FieldId::WLanguage => f.w_language = cycle_str(LANG_CHOICES, &f.w_language, delta),
             FieldId::WTranslate => f.w_translate = !f.w_translate,
             FieldId::WThreads => f.w_threads = cycle_threads(f.w_threads, delta),
@@ -854,13 +924,7 @@ impl EngineState {
 
             FieldId::PkModel => f.pk_model = cycle_model("parakeet", &f.pk_model, delta),
             FieldId::PkModelType => {
-                let idx = PARAKEET_MODEL_TYPES
-                    .iter()
-                    .position(|c| c.as_deref() == f.pk_model_type.as_deref())
-                    .map(|i| i as i32)
-                    .unwrap_or(0);
-                let n = (idx + delta).rem_euclid(PARAKEET_MODEL_TYPES.len() as i32);
-                f.pk_model_type = PARAKEET_MODEL_TYPES[n as usize].map(|s| s.to_string());
+                f.pk_model_type = cycle_copy(PARAKEET_MODEL_TYPES, f.pk_model_type, delta);
             }
             FieldId::PkOnDemandLoading => f.pk_on_demand_loading = !f.pk_on_demand_loading,
 
@@ -897,7 +961,7 @@ impl EngineState {
             FieldId::CoOnDemandLoading => f.co_on_demand_loading = !f.co_on_demand_loading,
 
             FieldId::OvModel => f.ov_model = cycle_model("openvino", &f.ov_model, delta),
-            FieldId::OvDevice => f.ov_device = cycle_str(OV_DEVICE_CHOICES, &f.ov_device, delta),
+            FieldId::OvDevice => f.ov_device = cycle_copy(OpenVinoDevice::ALL, f.ov_device, delta),
             FieldId::OvLanguage => f.ov_language = cycle_str(LANG_CHOICES, &f.ov_language, delta),
             FieldId::OvThreads => f.ov_threads = cycle_threads(f.ov_threads, delta),
             FieldId::OvOnDemandLoading => f.ov_on_demand_loading = !f.ov_on_demand_loading,
@@ -913,18 +977,17 @@ impl EngineState {
 /// special-cased: the daemon resolves shorthand model names like `tiny.en`
 /// against built-in download URLs rather than a directory on disk, so we
 /// skip the on-disk check for Whisper. Returns None for unknown engines.
-fn active_model_for_engine(engine: &str, f: &AllFields) -> Option<String> {
+fn active_model_for_engine(engine: TranscriptionEngine, f: &AllFields) -> Option<String> {
     match engine {
-        "whisper" => None,
-        "parakeet" => Some(f.pk_model.clone()),
-        "moonshine" => Some(f.mn_model.clone()),
-        "sensevoice" => Some(f.sv_model.clone()),
-        "paraformer" => Some(f.pf_model.clone()),
-        "dolphin" => Some(f.dol_model.clone()),
-        "omnilingual" => Some(f.om_model.clone()),
-        "cohere" => Some(f.co_model.clone()),
-        "openvino" => Some(f.ov_model.clone()),
-        _ => None,
+        TranscriptionEngine::Whisper | TranscriptionEngine::Soniox => None,
+        TranscriptionEngine::Parakeet => Some(f.pk_model.clone()),
+        TranscriptionEngine::Moonshine => Some(f.mn_model.clone()),
+        TranscriptionEngine::SenseVoice => Some(f.sv_model.clone()),
+        TranscriptionEngine::Paraformer => Some(f.pf_model.clone()),
+        TranscriptionEngine::Dolphin => Some(f.dol_model.clone()),
+        TranscriptionEngine::Omnilingual => Some(f.om_model.clone()),
+        TranscriptionEngine::Cohere => Some(f.co_model.clone()),
+        TranscriptionEngine::OpenVino => Some(f.ov_model.clone()),
     }
 }
 
@@ -1017,6 +1080,19 @@ fn model_present_on_disk(engine: &str, name: &str) -> bool {
     crate::model_catalog::model_installed(engine, name)
 }
 
+fn cycle_copy<T: Copy + PartialEq>(choices: &[T], current: T, delta: i32) -> T {
+    if choices.is_empty() {
+        return current;
+    }
+    let idx = choices
+        .iter()
+        .position(|c| *c == current)
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    let new = (idx + delta).rem_euclid(choices.len() as i32);
+    choices[new as usize]
+}
+
 fn cycle_str(choices: &[&'static str], current: &str, delta: i32) -> String {
     if choices.is_empty() {
         return current.to_string();
@@ -1107,30 +1183,33 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 /// the picker. Cohere is on this list because the int8 community export
 /// uses MatMulNBits(bits=8) which MIGraphX 7.2 rejects; will move off
 /// once an int4 / FP16 export ships.
-const AMD_CPU_ONLY_ENGINES: &[&str] = &[
-    "moonshine",
-    "sensevoice",
-    "paraformer",
-    "dolphin",
-    "omnilingual",
-    "cohere",
+const AMD_CPU_ONLY_ENGINES: &[TranscriptionEngine] = &[
+    TranscriptionEngine::Moonshine,
+    TranscriptionEngine::SenseVoice,
+    TranscriptionEngine::Paraformer,
+    TranscriptionEngine::Dolphin,
+    TranscriptionEngine::Omnilingual,
+    TranscriptionEngine::Cohere,
 ];
 
-fn engine_value_for_display(engine: &str) -> String {
+fn engine_value_for_display(engine: TranscriptionEngine) -> String {
     if cfg!(feature = "onnx-migraphx-enabled") && AMD_CPU_ONLY_ENGINES.contains(&engine) {
-        format!("{}  (CPU on AMD GPU)", engine)
+        format!("{}  (CPU on AMD GPU)", engine.name())
     } else {
-        engine.to_string()
+        engine.name().to_string()
     }
 }
 
 fn field_label_value(state: &EngineState, fid: FieldId) -> (&'static str, String) {
     let f = &state.fields;
     match fid {
-        FieldId::Engine => ("Engine", engine_value_for_display(&state.engine)),
+        FieldId::Engine => ("Engine", engine_value_for_display(state.engine)),
 
         FieldId::WModel => ("Whisper · model", f.w_model.clone()),
-        FieldId::WMode => ("Whisper · execution mode", f.w_mode.clone()),
+        FieldId::WMode => (
+            "Whisper · execution mode",
+            whisper_mode_str(f.w_mode).to_string(),
+        ),
         FieldId::WLanguage => ("Whisper · language", f.w_language.clone()),
         FieldId::WTranslate => ("Whisper · translate to English", yesno(f.w_translate)),
         FieldId::WThreads => (
@@ -1209,7 +1288,7 @@ fn field_label_value(state: &EngineState, fid: FieldId) -> (&'static str, String
         FieldId::PkModelType => (
             "Parakeet · model architecture",
             f.pk_model_type
-                .as_deref()
+                .map(parakeet_model_type_str)
                 .unwrap_or("auto-detect")
                 .to_string(),
         ),
@@ -1298,7 +1377,7 @@ fn field_label_value(state: &EngineState, fid: FieldId) -> (&'static str, String
         ),
 
         FieldId::OvModel => ("OpenVINO · model", f.ov_model.clone()),
-        FieldId::OvDevice => ("OpenVINO · device", f.ov_device.clone()),
+        FieldId::OvDevice => ("OpenVINO · device", f.ov_device.as_str().to_string()),
         FieldId::OvLanguage => ("OpenVINO · language", f.ov_language.clone()),
         FieldId::OvThreads => (
             "OpenVINO · threads",
@@ -1352,7 +1431,7 @@ fn engine_guidance(state: &EngineState) -> Vec<Line<'static>> {
         )));
         lines.push(Line::from(format!(
             "This engine needs the {} family. Saving will also switch the binary to:",
-            family_name(EngineState::required_family(&state.engine))
+            family_name(EngineState::required_family(state.engine))
         )));
         lines.push(Line::from(Span::styled(
             format!("    {} ({})", target.display(), target.binary_name()),
@@ -1741,7 +1820,7 @@ fn guidance(state: &EngineState) -> Vec<Line<'_>> {
         FieldId::CoThreads => threads_guidance("Cohere"),
         FieldId::CoOnDemandLoading => on_demand_guidance("Cohere"),
 
-        FieldId::OvDevice => openvino_device_guidance(&f.ov_device),
+        FieldId::OvDevice => openvino_device_guidance(f.ov_device),
         FieldId::OvLanguage => vec![
             heading("OpenVINO · language"),
             Line::from(""),
@@ -1815,25 +1894,24 @@ fn guidance(state: &EngineState) -> Vec<Line<'_>> {
     }
 }
 
-fn openvino_device_guidance(device: &str) -> Vec<Line<'static>> {
-    let device = device.to_ascii_uppercase();
-    let (summary, packages, check) = match device.as_str() {
-        "NPU" => (
+fn openvino_device_guidance(device: OpenVinoDevice) -> Vec<Line<'static>> {
+    let (summary, packages, check) = match device {
+        OpenVinoDevice::Npu => (
             "Intel's dedicated low-power AI accelerator.",
             "openvino openvino-intel-npu-plugin intel-npu-driver",
             "Reboot after installing the driver; then verify /dev/accel/accel* exists.",
         ),
-        "GPU" => (
+        OpenVinoDevice::Gpu => (
             "Intel integrated or discrete GPU.",
             "openvino openvino-intel-gpu-plugin level-zero-loader intel-compute-runtime",
             "Verify the device node with: ls /dev/dri/renderD*",
         ),
-        "CPU" => (
+        OpenVinoDevice::Cpu => (
             "Portable CPU inference; no accelerator driver is required.",
             "openvino",
             "This is the simplest fallback when no Intel accelerator is available.",
         ),
-        _ => (
+        OpenVinoDevice::Auto => (
             "Let OpenVINO choose from the installed device plugins.",
             "openvino, plus the NPU and/or GPU packages shown for those devices",
             "Install every plugin and driver that AUTO should be allowed to use.",
@@ -1841,7 +1919,7 @@ fn openvino_device_guidance(device: &str) -> Vec<Line<'static>> {
     };
 
     vec![
-        heading(format!("OpenVINO · {} device", device)),
+        heading(format!("OpenVINO · {} device", device.as_str())),
         Line::from(""),
         Line::from(summary),
         Line::from(""),
@@ -2049,7 +2127,7 @@ mod tests {
 
     #[test]
     fn openvino_engine_exposes_device_configuration() {
-        let rows = rows_for_engine_with_mode("openvino", "local");
+        let rows = rows_for_engine_with_mode(TranscriptionEngine::OpenVino, WhisperMode::Local);
         assert!(rows.contains(&FieldId::OvModel));
         assert!(rows.contains(&FieldId::OvDevice));
         assert!(rows.contains(&FieldId::OvLanguage));
@@ -2058,12 +2136,12 @@ mod tests {
 
     #[test]
     fn openvino_tui_guidance_matches_selected_device() {
-        let gpu = line_text(&openvino_device_guidance("GPU"));
+        let gpu = line_text(&openvino_device_guidance(OpenVinoDevice::Gpu));
         assert!(gpu.contains("openvino-intel-gpu-plugin"));
         assert!(gpu.contains("intel-compute-runtime"));
         assert!(!gpu.contains("intel-npu-driver"));
 
-        let npu = line_text(&openvino_device_guidance("NPU"));
+        let npu = line_text(&openvino_device_guidance(OpenVinoDevice::Npu));
         assert!(npu.contains("openvino-intel-npu-plugin"));
         assert!(npu.contains("intel-npu-driver"));
         assert!(!npu.contains("intel-compute-runtime"));

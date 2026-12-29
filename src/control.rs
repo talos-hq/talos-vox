@@ -22,10 +22,85 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::local_ipc;
+
+#[derive(Serialize)]
+struct LegacyOkReply {
+    ok: bool,
+    state: String,
+}
+
+/// Field order (`error` before `ok`) matches the historical byte-for-byte
+/// contract tested by `legacy_replies_are_byte_identical`.
+#[derive(Serialize)]
+struct LegacyErrReply {
+    error: String,
+    ok: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeU64 {
+    U64(u64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl MaybeU64 {
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(v) => Some(*v),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeStr {
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl MaybeStr {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct V1WireRequest {
+    #[serde(default)]
+    v: Option<MaybeU64>,
+    #[serde(default)]
+    cmd: Option<MaybeStr>,
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct V1Reply {
+    v: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<serde_json::Value>,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct V1OutboundRequest<'a> {
+    v: u64,
+    cmd: &'a str,
+}
 
 /// A request that drives the daemon's recording state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,23 +161,20 @@ fn reply_for(line: &str, state: &SharedState, commands: &mpsc::UnboundedSender<C
     // Legacy dialect. These shapes are a contract: see the byte-for-byte
     // tests below before touching them.
     match execute(parse_command(line), state, commands) {
-        Ok(state) => serde_json::json!({ "ok": true, "state": state }).to_string(),
-        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+        Ok(state) => serde_json::to_string(&LegacyOkReply { ok: true, state })
+            .expect("LegacyOkReply serialization cannot fail"),
+        Err(error) => serde_json::to_string(&LegacyErrReply { error, ok: false })
+            .expect("LegacyErrReply serialization cannot fail"),
     }
 }
 
 fn reply_v1(line: &str, state: &SharedState, commands: &mpsc::UnboundedSender<Command>) -> String {
-    let mut reply = serde_json::Map::new();
-    reply.insert("v".into(), PROTOCOL_VERSION.into());
-    let outcome = match serde_json::from_str::<serde_json::Value>(line) {
-        Err(e) => Err(format!("invalid JSON request: {e}")),
+    let (id, outcome) = match serde_json::from_str::<V1WireRequest>(line) {
+        Err(e) => (None, Err(format!("invalid JSON request: {e}"))),
         Ok(request) => {
-            if let Some(id) = request.get("id") {
-                reply.insert("id".into(), id.clone());
-            }
-            match (
-                request.get("v").and_then(|v| v.as_u64()),
-                request.get("cmd").and_then(|c| c.as_str()),
+            let outcome = match (
+                request.v.as_ref().and_then(MaybeU64::as_u64),
+                request.cmd.as_ref().and_then(MaybeStr::as_str),
             ) {
                 (Some(PROTOCOL_VERSION), Some(cmd)) => execute(parse_command(cmd), state, commands),
                 (Some(PROTOCOL_VERSION), None) => Err("request has no string \"cmd\"".to_string()),
@@ -110,20 +182,27 @@ fn reply_v1(line: &str, state: &SharedState, commands: &mpsc::UnboundedSender<Co
                     "unsupported protocol version {v}; this daemon speaks v{PROTOCOL_VERSION}"
                 )),
                 (None, _) => Err("request has no integer \"v\"".to_string()),
-            }
+            };
+            (request.id, outcome)
         }
     };
-    match outcome {
-        Ok(state) => {
-            reply.insert("ok".into(), true.into());
-            reply.insert("state".into(), state.into());
-        }
-        Err(error) => {
-            reply.insert("ok".into(), false.into());
-            reply.insert("error".into(), error.into());
-        }
-    }
-    serde_json::Value::Object(reply).to_string()
+    let reply = match outcome {
+        Ok(state) => V1Reply {
+            v: PROTOCOL_VERSION,
+            id,
+            ok: true,
+            state: Some(state),
+            error: None,
+        },
+        Err(error) => V1Reply {
+            v: PROTOCOL_VERSION,
+            id,
+            ok: false,
+            state: None,
+            error: Some(error),
+        },
+    };
+    serde_json::to_string(&reply).expect("V1Reply serialization cannot fail")
 }
 
 async fn serve_connection(
@@ -181,10 +260,12 @@ pub fn serve(path: &Path, state: SharedState) -> io::Result<mpsc::UnboundedRecei
 /// Send one v1 command (`start`, `stop` or `status`) and return the reply
 /// object. A reply with `"ok": false` is returned as is, not as an error.
 pub fn request_v1(path: &Path, cmd: &str) -> io::Result<serde_json::Value> {
-    request(
-        path,
-        &serde_json::json!({ "v": PROTOCOL_VERSION, "cmd": cmd }).to_string(),
-    )
+    let payload = serde_json::to_string(&V1OutboundRequest {
+        v: PROTOCOL_VERSION,
+        cmd,
+    })
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    request(path, &payload)
 }
 
 /// Send one raw request line (a legacy word, or a v1 JSON object) and

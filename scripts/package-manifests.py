@@ -27,14 +27,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+
+from _env import EnvKey, child_env
 
 ROOT = Path(__file__).resolve().parent.parent
 CASK_TEMPLATE = ROOT / "packaging/homebrew-tap/Casks/voxtype.rb.in"
@@ -56,6 +59,123 @@ ZERO_SHA = "0" * 64
 PLACEHOLDER = re.compile(r"@[A-Z0-9_]+@")
 
 
+class ManifestType(str, Enum):
+    """Supported WinGet manifest kinds."""
+
+    VERSION = "version"
+    INSTALLER = "installer"
+    DEFAULT_LOCALE = "defaultLocale"
+    LOCALE = "locale"
+    SINGLETON = "singleton"
+
+
+EXPECTED_MULTI_FILE_TYPES: tuple[ManifestType, ...] = (
+    ManifestType.DEFAULT_LOCALE,
+    ManifestType.INSTALLER,
+    ManifestType.VERSION,
+)
+
+
+@dataclass(frozen=True)
+class RenderValues:
+    """Typed template placeholder values for Homebrew cask and WinGet manifests."""
+
+    version: str
+    repo: str
+    dmg_sha256: str
+    installer_url: str
+    installer_sha256: str
+    release_notes_url: str
+    package_id: str
+
+    def to_placeholders(self) -> dict[str, str]:
+        return {
+            "VERSION": self.version,
+            "REPO": self.repo,
+            "DMG_SHA256": self.dmg_sha256,
+            "INSTALLER_URL": self.installer_url,
+            "INSTALLER_SHA256": self.installer_sha256,
+            "RELEASE_NOTES_URL": self.release_notes_url,
+            "PACKAGE_ID": self.package_id,
+        }
+
+
+@dataclass(frozen=True)
+class WinGetIdentity:
+    """Shared package identity tuple verified across multi-file WinGet manifests."""
+
+    package_identifier: str
+    package_version: str
+    manifest_version: str
+
+
+@dataclass(frozen=True)
+class WinGetManifest:
+    """Parsed WinGet YAML manifest with typed header fields."""
+
+    path: Path
+    manifest_type: ManifestType
+    identity: WinGetIdentity
+    default_locale: str | None
+    package_locale: str | None
+    has_schema_header: bool
+    raw: dict[str, object]
+
+    def expected_filename(self) -> str:
+        pkg = self.identity.package_identifier
+        if self.manifest_type is ManifestType.VERSION:
+            return f"{pkg}.yaml"
+        if self.manifest_type is ManifestType.INSTALLER:
+            return f"{pkg}.installer.yaml"
+        if self.manifest_type is ManifestType.DEFAULT_LOCALE:
+            return f"{pkg}.locale.{self.package_locale}.yaml"
+        return pkg
+
+
+def _optional_str(mapping: dict[str, object], key: str) -> str | None:
+    value = mapping.get(key)
+    return value if isinstance(value, str) else None
+
+
+def parse_winget_manifest(path: Path) -> tuple[WinGetManifest | None, list[str]]:
+    """Parse one WinGet YAML manifest into a typed [`WinGetManifest`]."""
+    import yaml
+
+    text = path.read_text(encoding="utf-8")
+    # WinGet reads YAML 1.2; safe_load is close enough for these files,
+    # which quote every value that could be read as another type.
+    loaded: object = yaml.safe_load(text)
+    if not isinstance(loaded, dict):
+        return None, [f"{path}: expected YAML mapping at root"]
+    doc: dict[str, object] = {str(k): v for k, v in loaded.items()}
+
+    raw_type = doc.get("ManifestType")
+    try:
+        manifest_type = ManifestType(raw_type)
+    except ValueError:
+        return None, [f"{path}: unknown ManifestType {raw_type!r}"]
+
+    manifest_version = _optional_str(doc, "ManifestVersion")
+    if not manifest_version:
+        return None, [f"{path}: missing string ManifestVersion"]
+
+    identity = WinGetIdentity(
+        package_identifier=_optional_str(doc, "PackageIdentifier") or "",
+        package_version=_optional_str(doc, "PackageVersion") or "",
+        manifest_version=manifest_version,
+    )
+    manifest = WinGetManifest(
+        path=path,
+        manifest_type=manifest_type,
+        identity=identity,
+        default_locale=_optional_str(doc, "DefaultLocale"),
+        package_locale=_optional_str(doc, "PackageLocale"),
+        has_schema_header=text.startswith("# yaml-language-server: $schema="),
+        raw=doc,
+    )
+    return manifest, []
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -64,9 +184,9 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def fill(template: str, values: dict[str, str]) -> str:
+def fill(template: str, values: RenderValues) -> str:
     out = template
-    for key, value in values.items():
+    for key, value in values.to_placeholders().items():
         out = out.replace("@" + key + "@", value)
     leftover = PLACEHOLDER.search(out)
     if leftover:
@@ -75,9 +195,9 @@ def fill(template: str, values: dict[str, str]) -> str:
 
 
 def render(args: argparse.Namespace) -> int:
-    version = args.version.removeprefix("v")
+    version: str = args.version.removeprefix("v")
     out = Path(args.out)
-    repo = args.repo
+    repo: str = args.repo
     base = f"https://github.com/{repo}/releases/download/v{version}"
 
     def checksum(path: str | None, what: str) -> str | None:
@@ -93,20 +213,20 @@ def render(args: argparse.Namespace) -> int:
     if dmg_sha is None and win_sha is None:
         raise SystemExit("nothing to render: pass --dmg and/or --windows-installer, or --dry-run")
 
-    values = {
-        "VERSION": version,
-        "REPO": repo,
-        "DMG_SHA256": dmg_sha or "",
-        "INSTALLER_URL": f"{base}/voxtype-{version}-windows-x64-setup.exe",
-        "INSTALLER_SHA256": (win_sha or "").upper(),
-        "RELEASE_NOTES_URL": f"https://github.com/{repo}/releases/tag/v{version}",
-        "PACKAGE_ID": WINGET_ID,
-    }
+    values = RenderValues(
+        version=version,
+        repo=repo,
+        dmg_sha256=dmg_sha or "",
+        installer_url=f"{base}/voxtype-{version}-windows-x64-setup.exe",
+        installer_sha256=(win_sha or "").upper(),
+        release_notes_url=f"https://github.com/{repo}/releases/tag/v{version}",
+        package_id=WINGET_ID,
+    )
 
     if dmg_sha:
         cask = out / "homebrew-tap/Casks" / f"{CASK}.rb"
         cask.parent.mkdir(parents=True, exist_ok=True)
-        cask.write_text(fill(CASK_TEMPLATE.read_text(), values))
+        cask.write_text(fill(CASK_TEMPLATE.read_text(encoding="utf-8"), values), encoding="utf-8")
         print(f"wrote {cask}")
     else:
         print("no macOS DMG: skipped the Homebrew cask")
@@ -118,71 +238,69 @@ def render(args: argparse.Namespace) -> int:
         dest.mkdir(parents=True, exist_ok=True)
         for tmpl in sorted(WINGET_TEMPLATES.glob("*.yaml.in")):
             target = dest / tmpl.name.removesuffix(".in").replace("PACKAGE_ID", WINGET_ID)
-            target.write_text(fill(tmpl.read_text(), values))
+            target.write_text(fill(tmpl.read_text(encoding="utf-8"), values), encoding="utf-8")
             print(f"wrote {target}")
     else:
         print("no Windows installer: skipped the WinGet manifest")
     return 0
 
 
-def load_schema(kind: str, version: str, cache: Path) -> dict:
-    path = cache / f"manifest.{kind}.{version}.json"
+def load_schema(kind: ManifestType, version: str, cache: Path) -> dict[str, object]:
+    path = cache / f"manifest.{kind.value}.{version}.json"
     if not path.exists():
-        url = SCHEMA_URL.format(commit=SCHEMA_COMMIT, ver=version, kind=kind)
+        url = SCHEMA_URL.format(commit=SCHEMA_COMMIT, ver=version, kind=kind.value)
         with urllib.request.urlopen(url, timeout=30) as resp:
             path.write_bytes(resp.read())
-    return json.loads(path.read_text())
+    loaded: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise SystemExit(f"schema {path} is not a JSON object")
+    return {str(k): v for k, v in loaded.items()}
 
 
 def validate_winget(manifests: list[Path], cache: Path) -> list[str]:
     import jsonschema
-    import yaml
 
     errors: list[str] = []
-    docs = {}
+    parsed: list[WinGetManifest] = []
     for path in manifests:
-        # WinGet reads YAML 1.2; safe_load is close enough for these files,
-        # which quote every value that could be read as another type.
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        docs[path] = doc
-        kind = {
-            "version": "version",
-            "installer": "installer",
-            "defaultLocale": "defaultLocale",
-            "locale": "locale",
-            "singleton": "singleton",
-        }.get(doc.get("ManifestType", ""))
-        if kind is None:
-            errors.append(f"{path}: unknown ManifestType {doc.get('ManifestType')!r}")
+        manifest, parse_errors = parse_winget_manifest(path)
+        if parse_errors or manifest is None:
+            errors.extend(parse_errors)
             continue
-        schema = load_schema(kind, doc["ManifestVersion"], cache)
+        parsed.append(manifest)
+        schema = load_schema(manifest.manifest_type, manifest.identity.manifest_version, cache)
         validator = jsonschema.Draft7Validator(schema)
-        for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.path)):
+        for err in sorted(validator.iter_errors(manifest.raw), key=lambda e: list(e.path)):
             where = "/".join(str(p) for p in err.path) or "(root)"
             errors.append(f"{path.name}: {where}: {err.message}")
-        if not path.read_text(encoding="utf-8").startswith("# yaml-language-server: $schema="):
+        if not manifest.has_schema_header:
             errors.append(f"{path.name}: missing the yaml-language-server schema header")
 
     # The multi-file manifest must agree on identity and version, and the
     # version manifest must name a default locale that exists.
-    ids = {(d.get("PackageIdentifier"), d.get("PackageVersion"), d.get("ManifestVersion")) for d in docs.values()}
-    if len(ids) > 1:
-        errors.append(f"manifests disagree on identifier/version/schema: {sorted(map(str, ids))}")
-    types = sorted(d.get("ManifestType") for d in docs.values())
-    if types != ["defaultLocale", "installer", "version"]:
-        errors.append(f"expected version + installer + defaultLocale manifests, got {types}")
-    for path, d in docs.items():
-        if d.get("ManifestType") == "version":
-            locales = {x.get("PackageLocale") for x in docs.values() if x.get("ManifestType") == "defaultLocale"}
-            if d.get("DefaultLocale") not in locales:
-                errors.append(f"{path.name}: DefaultLocale {d.get('DefaultLocale')} has no defaultLocale manifest")
-        expected = f"{d.get('PackageIdentifier')}" + {
-            "version": ".yaml",
-            "installer": ".installer.yaml",
-            "defaultLocale": f".locale.{d.get('PackageLocale')}.yaml",
-        }.get(d.get("ManifestType"), "")
-        if path.name != expected:
-            errors.append(f"{path.name}: winget-pkgs expects the file name {expected}")
+    identities = {m.identity for m in parsed}
+    if len(identities) > 1:
+        errors.append(
+            f"manifests disagree on identifier/version/schema: {sorted(map(str, identities))}"
+        )
+    types = tuple(sorted((m.manifest_type for m in parsed), key=lambda t: t.value))
+    if types != EXPECTED_MULTI_FILE_TYPES:
+        errors.append(
+            f"expected version + installer + defaultLocale manifests, got {[t.value for t in types]}"
+        )
+    locales = {
+        m.package_locale
+        for m in parsed
+        if m.manifest_type is ManifestType.DEFAULT_LOCALE and m.package_locale is not None
+    }
+    for manifest in parsed:
+        if manifest.manifest_type is ManifestType.VERSION and manifest.default_locale not in locales:
+            errors.append(
+                f"{manifest.path.name}: DefaultLocale {manifest.default_locale} has no defaultLocale manifest"
+            )
+        expected = manifest.expected_filename()
+        if manifest.path.name != expected:
+            errors.append(f"{manifest.path.name}: winget-pkgs expects the file name {expected}")
     return errors
 
 
@@ -196,9 +314,14 @@ def validate_cask(cask: Path) -> list[str]:
             shutil.rmtree(tap)
         (tap / "Casks").mkdir(parents=True)
         shutil.copy(cask, tap / "Casks" / cask.name)
-        env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1")
+        env = child_env(
+            {
+                EnvKey.HOMEBREW_NO_AUTO_UPDATE: "1",
+                EnvKey.HOMEBREW_NO_ANALYTICS: "1",
+            }
+        )
         name = f"{TAP.split('/')[0]}/{TAP.split('/')[1]}-validate/{cask.stem}"
-        errors = []
+        errors: list[str] = []
         trusted = False
         try:
             # Homebrew refuses to load a cask from a tap that hasn't been
@@ -267,7 +390,7 @@ def main() -> int:
     v.add_argument("--schema-cache", help="directory to keep downloaded WinGet schemas in")
     v.set_defaults(func=validate)
     args = p.parse_args()
-    return args.func(args)
+    return int(args.func(args))
 
 
 if __name__ == "__main__":

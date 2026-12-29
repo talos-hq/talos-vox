@@ -48,9 +48,10 @@
 use super::streaming::{SegmentId, StreamHandle, StreamingEvent, StreamingTranscriber};
 use super::Transcriber;
 use crate::config::SonioxConfig;
+use crate::env::EnvKey;
 use crate::error::TranscribeError;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -145,7 +146,7 @@ impl SonioxTranscriber {
         let api_key = config
             .api_key
             .clone()
-            .or_else(|| std::env::var("SONIOX_API_KEY").ok())
+            .or_else(|| EnvKey::SonioxApiKey.get_string())
             .ok_or_else(|| {
                 TranscribeError::ConfigError(
                     "Soniox API key required: set [soniox] api_key or SONIOX_API_KEY".into(),
@@ -202,54 +203,87 @@ impl SonioxTranscriber {
         Ok(self.async_client.get().expect("just initialized"))
     }
 
-    fn init_frame(&self) -> String {
+    fn build_context(&self) -> Option<SonioxContext<'_>> {
+        let text = self
+            .config
+            .context
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let terms = (!self.context_terms.is_empty()).then_some(self.context_terms.as_slice());
+        if text.is_none() && terms.is_none() {
+            None
+        } else {
+            Some(SonioxContext { text, terms })
+        }
+    }
+
+    fn init_frame_with_key(&self, api_key: &str) -> String {
         // `enable_endpoint_detection: true` is hardcoded. Turning it off
         // is strictly worse — mid-stream segment finals don't fire on
         // natural pauses, so partials churn more. The stop pipeline still
         // works either way because we drive `{"type":"finalize"}` explicitly.
-        let mut obj = serde_json::json!({
-            "api_key": self.api_key,
-            "model": self.config.model,
-            "audio_format": AUDIO_FORMAT,
-            "sample_rate": SAMPLE_RATE,
-            "num_channels": 1,
-            "language_hints": self.config.language_hints,
-            "enable_endpoint_detection": true,
-        });
-        // Only meaningful when hints are present; Soniox ignores otherwise
-        // but keep the frame clean by gating on non-empty hints.
-        if !self.config.language_hints.is_empty() {
-            obj["language_hints_strict"] =
-                serde_json::Value::Bool(self.config.language_hints_strict);
-        }
-        let mut ctx_obj = serde_json::Map::new();
-        if let Some(text) = self
-            .config
-            .context
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            ctx_obj.insert("text".to_string(), serde_json::Value::String(text.clone()));
-        }
-        if !self.context_terms.is_empty() {
-            ctx_obj.insert(
-                "terms".to_string(),
-                serde_json::Value::Array(
-                    self.context_terms
-                        .iter()
-                        .map(|t| serde_json::Value::String(t.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        if !ctx_obj.is_empty() {
-            obj["context"] = serde_json::Value::Object(ctx_obj);
-        }
-        obj.to_string()
+        let frame = SonioxInitFrame {
+            api_key,
+            model: &self.config.model,
+            audio_format: AUDIO_FORMAT,
+            sample_rate: SAMPLE_RATE,
+            num_channels: 1,
+            language_hints: &self.config.language_hints,
+            enable_endpoint_detection: true,
+            // Only meaningful when hints are present; Soniox ignores otherwise
+            // but keep the frame clean by gating on non-empty hints.
+            language_hints_strict: (!self.config.language_hints.is_empty())
+                .then_some(self.config.language_hints_strict),
+            context: self.build_context(),
+        };
+        serde_json::to_string(&frame).expect("SonioxInitFrame serialization cannot fail")
+    }
+
+    fn init_frame(&self) -> String {
+        self.init_frame_with_key(&self.api_key)
+    }
+
+    fn redacted_init_frame(&self) -> String {
+        self.init_frame_with_key("***")
     }
 }
 
-// === Soniox WebSocket protocol types ===
+// === Soniox WebSocket & REST protocol types ===
+
+#[derive(Serialize, Debug)]
+struct SonioxContext<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terms: Option<&'a [String]>,
+}
+
+#[derive(Serialize, Debug)]
+struct SonioxInitFrame<'a> {
+    api_key: &'a str,
+    model: &'a str,
+    audio_format: &'static str,
+    sample_rate: u32,
+    num_channels: u8,
+    language_hints: &'a [String],
+    enable_endpoint_detection: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_hints_strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<SonioxContext<'a>>,
+}
+
+#[derive(Serialize, Debug)]
+struct SonioxAsyncJobRequest<'a> {
+    model: &'a str,
+    file_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_hints: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_hints_strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<SonioxContext<'a>>,
+}
 
 #[derive(Deserialize, Debug, Default)]
 struct ServerMessage {
@@ -301,24 +335,6 @@ fn f32_to_s16le_bytes(samples: &[f32]) -> Vec<u8> {
 /// for tail revisions.
 fn common_prefix_char_count(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
-}
-
-/// Replace the `api_key` value in a Soniox init-frame JSON string with
-/// `***` so the wire-trace log doesn't leak credentials. Parses + re-emits
-/// via serde_json so the result handles any formatting variation.
-/// Returns the original frame unchanged if it doesn't parse or has no
-/// api_key field (logging shouldn't crash on edge cases).
-fn redact_api_key(frame: &str) -> String {
-    let mut value: serde_json::Value = match serde_json::from_str(frame) {
-        Ok(v) => v,
-        Err(_) => return frame.to_string(),
-    };
-    if let Some(obj) = value.as_object_mut() {
-        if obj.contains_key("api_key") {
-            obj.insert("api_key".into(), serde_json::Value::String("***".into()));
-        }
-    }
-    value.to_string()
 }
 
 /// Soniox emits special control tokens such as `<end>` (endpoint
@@ -539,7 +555,7 @@ impl SonioxTranscriber {
         let (mut write, mut read) = ws_stream.split();
 
         let init = self.init_frame();
-        tracing::debug!(target: "voxtype::soniox::wire", "-> init {}", redact_api_key(&init));
+        tracing::debug!(target: "voxtype::soniox::wire", "-> init {}", self.redacted_init_frame());
         write.send(Message::Text(init)).await.map_err(|e| {
             TranscribeError::InferenceFailed(format!("Soniox: send init failed: {}", e))
         })?;
@@ -734,46 +750,25 @@ impl SonioxTranscriber {
         );
 
         // 2. Create transcription job.
-        let mut body = serde_json::json!({
-            "model": self.config.model,
-            "file_id": file_id,
-        });
-        if !self.config.language_hints.is_empty() {
-            body["language_hints"] = serde_json::json!(self.config.language_hints);
-            body["language_hints_strict"] = serde_json::json!(self.config.language_hints_strict);
-        }
         // Mirror the init_frame context shape: text + terms together.
         // Critical for meeting mode (which forces async), where users
         // configuring `terms_file` would otherwise silently lose
         // vocabulary boosts that work fine for realtime dictation.
-        let mut ctx_obj = serde_json::Map::new();
-        if let Some(text) = self
-            .config
-            .context
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            ctx_obj.insert("text".to_string(), serde_json::Value::String(text.clone()));
-        }
-        if !self.context_terms.is_empty() {
-            ctx_obj.insert(
-                "terms".to_string(),
-                serde_json::Value::Array(
-                    self.context_terms
-                        .iter()
-                        .map(|t| serde_json::Value::String(t.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        if !ctx_obj.is_empty() {
-            body["context"] = serde_json::Value::Object(ctx_obj);
-        }
+        let has_hints = !self.config.language_hints.is_empty();
+        let job_req = SonioxAsyncJobRequest {
+            model: &self.config.model,
+            file_id: &file_id,
+            language_hints: has_hints.then_some(self.config.language_hints.as_slice()),
+            language_hints_strict: has_hints.then_some(self.config.language_hints_strict),
+            context: self.build_context(),
+        };
+        let body = serde_json::to_string(&job_req)
+            .expect("SonioxAsyncJobRequest serialization cannot fail");
         let resp = client
             .post(format!("{}/transcriptions", SONIOX_ASYNC_BASE))
             .header("Authorization", &auth)
             .header("Content-Type", "application/json")
-            .body(body.to_string())
+            .body(body)
             .send()
             .await
             .map_err(|e| {
@@ -937,10 +932,19 @@ impl StreamingTranscriber for SonioxTranscriber {
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
 
         let init = self.init_frame();
+        let redacted_init = self.redacted_init_frame();
         let type_partials = self.config.type_partials;
 
         let task = tokio::spawn(async move {
-            run_streaming_session(init, type_partials, samples_rx, events_tx, cancel_rx).await
+            run_streaming_session(
+                init,
+                redacted_init,
+                type_partials,
+                samples_rx,
+                events_tx,
+                cancel_rx,
+            )
+            .await
         });
 
         Ok(StreamHandle {
@@ -963,6 +967,7 @@ async fn send_fatal(events_tx: &mpsc::Sender<StreamingEvent>, msg: String) {
 
 async fn run_streaming_session(
     init_frame: String,
+    redacted_init_frame: String,
     type_partials: bool,
     mut samples_rx: mpsc::Receiver<Vec<f32>>,
     events_tx: mpsc::Sender<StreamingEvent>,
@@ -988,7 +993,7 @@ async fn run_streaming_session(
     let (mut write, mut read) = ws_stream.split();
 
     // Send init.
-    tracing::debug!(target: "voxtype::soniox::wire", "-> init {}", redact_api_key(&init_frame));
+    tracing::debug!(target: "voxtype::soniox::wire", "-> init {}", redacted_init_frame);
     if let Err(e) = write.send(Message::Text(init_frame)).await {
         send_fatal(&events_tx, format!("Soniox: send init failed: {}", e)).await;
         return Ok(());
@@ -1205,7 +1210,7 @@ mod tests {
 
     #[test]
     fn requires_api_key_from_config_or_env() {
-        std::env::remove_var("SONIOX_API_KEY");
+        EnvKey::SonioxApiKey.remove_var();
         let err = SonioxTranscriber::new(cfg_with_key(None)).unwrap_err();
         assert!(matches!(err, TranscribeError::ConfigError(_)));
     }

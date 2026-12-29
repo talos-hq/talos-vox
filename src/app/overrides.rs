@@ -172,19 +172,12 @@ pub(crate) fn apply_cli_overrides(config: &mut config::Config, cli: &Cli) -> Opt
     if cli.on_demand_loading {
         config.whisper.on_demand_loading = true;
     }
-    if let Some(ref mode) = cli.whisper_mode {
-        match mode.to_lowercase().as_str() {
-            "local" => config.whisper.mode = Some(config::WhisperMode::Local),
-            "remote" => config.whisper.mode = Some(config::WhisperMode::Remote),
-            "cli" => config.whisper.mode = Some(config::WhisperMode::Cli),
-            _ => {
-                eprintln!(
-                    "Error: Invalid whisper mode '{}'. Valid options: local, remote, cli",
-                    mode
-                );
-                std::process::exit(1);
-            }
-        }
+    if let Some(mode) = cli.whisper_mode {
+        config.whisper.mode = Some(match mode {
+            voxtype::WhisperModeArg::Local => config::WhisperMode::Local,
+            voxtype::WhisperModeArg::Remote => config::WhisperMode::Remote,
+            voxtype::WhisperModeArg::Cli => config::WhisperMode::Cli,
+        });
     }
     if let Some(ref model) = cli.secondary_model {
         config.whisper.secondary_model = Some(model.clone());
@@ -302,18 +295,11 @@ pub(crate) fn apply_cli_overrides(config: &mut config::Config, cli: &Cli) -> Opt
     if let Some(ref path) = cli.file_path {
         config.output.file_path = Some(path.clone());
     }
-    if let Some(ref mode) = cli.file_mode {
-        match mode.to_lowercase().as_str() {
-            "overwrite" => config.output.file_mode = config::FileMode::Overwrite,
-            "append" => config.output.file_mode = config::FileMode::Append,
-            _ => {
-                eprintln!(
-                    "Error: Invalid file mode '{}'. Valid options: overwrite, append",
-                    mode
-                );
-                std::process::exit(1);
-            }
-        }
+    if let Some(mode) = cli.file_mode {
+        config.output.file_mode = match mode {
+            voxtype::FileModeArg::Overwrite => config::FileMode::Overwrite,
+            voxtype::FileModeArg::Append => config::FileMode::Append,
+        };
     }
     if let Some(ref cmd) = cli.pre_output_command {
         config.output.pre_output_command = Some(cmd.clone());
@@ -340,10 +326,11 @@ pub(crate) fn apply_cli_overrides(config: &mut config::Config, cli: &Cli) -> Opt
     if let Some(ms) = cli.click_to_focus_delay_ms {
         config.output.click_to_focus_delay_ms = ms;
     }
-    if let Some(method) = cli.click_to_focus_method.as_deref() {
-        if let Ok(m) = method.parse() {
-            config.output.click_to_focus_method = m;
-        }
+    if let Some(method) = cli.click_to_focus_method {
+        config.output.click_to_focus_method = match method {
+            voxtype::FocusMethodArg::Activate => config::FocusMethod::Activate,
+            voxtype::FocusMethodArg::Click => config::FocusMethod::Click,
+        };
     }
     if let Some(ref cmd) = cli.focus_capture_command {
         config.output.focus_capture_command = Some(cmd.clone());
@@ -359,18 +346,11 @@ pub(crate) fn apply_cli_overrides(config: &mut config::Config, cli: &Cli) -> Opt
     if let Some(threshold) = cli.vad_threshold {
         config.vad.threshold = threshold.clamp(0.0, 1.0);
     }
-    if let Some(ref backend) = cli.vad_backend {
-        config.vad.backend = match backend.to_lowercase().as_str() {
-            "auto" => config::VadBackend::Auto,
-            "energy" => config::VadBackend::Energy,
-            "whisper" => config::VadBackend::Whisper,
-            _ => {
-                eprintln!(
-                    "Unknown VAD backend '{}'. Valid options: auto, energy, whisper",
-                    backend
-                );
-                std::process::exit(1);
-            }
+    if let Some(backend) = cli.vad_backend {
+        config.vad.backend = match backend {
+            voxtype::VadBackendArg::Auto => config::VadBackend::Auto,
+            voxtype::VadBackendArg::Energy => config::VadBackend::Energy,
+            voxtype::VadBackendArg::Whisper => config::VadBackend::Whisper,
         };
     }
     if let Some(min_speech) = cli.vad_min_speech_ms {
