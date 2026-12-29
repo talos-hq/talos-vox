@@ -75,37 +75,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libclang-dev cmake \
             libgtk-3-dev libglib2.0-dev libx11-dev libxi-dev libxtst-dev
 
-      - name: cargo clippy -- -D warnings
-        run: cargo clippy --all-targets --no-deps -- -D warnings
-
-      - uses: zackees/setup-soldr@v0
+      - uses: forge-ci/setup-soldr@v0
 
       # Make sure the toolchain soldr runs has a working cargo-clippy. See
       # the same step in desktop-app below. Workaround for
       # forge-ci/setup-soldr #673 (6bd89eb3); remove once the fix ships.
-      - name: Ensure clippy in the soldr toolchain
+      - name: Ensure clippy and rustfmt in the soldr toolchain
         shell: bash
         run: |
           tc="${SETUP_SOLDR_TOOLCHAIN_CHANNEL:-stable}"
-          ok() { soldr rustup run "$tc" cargo-clippy --version; }
+          ok() { soldr rustup run "$tc" cargo-clippy --version && soldr rustup run "$tc" rustfmt --version; }
           ok && exit 0
-          soldr rustup component remove clippy --toolchain "$tc" || true
-          soldr rustup component add clippy --toolchain "$tc"
+          soldr rustup component remove clippy rustfmt --toolchain "$tc" || true
+          soldr rustup component add clippy rustfmt --toolchain "$tc"
           ok && exit 0
           soldr rustup toolchain uninstall "$tc"
-          soldr rustup toolchain install "$tc" --profile minimal --component clippy
+          soldr rustup toolchain install "$tc" --profile minimal --component clippy --component rustfmt
           ok
+
+      - name: soldr lint --check
+        run: soldr lint --check
 
       # Parakeet's GPU paths (the CPU fallback from #4) are only compiled with
       # these features. load-dynamic needs no ONNX Runtime at build time.
@@ -121,24 +116,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libclang-dev cmake \
             libgtk-3-dev libglib2.0-dev libx11-dev libxi-dev libxtst-dev
 
-      - name: cargo test
-        run: cargo test
+      - uses: forge-ci/setup-soldr@v0
 
-      - uses: zackees/setup-soldr@v0
+      - name: cargo test
+        run: soldr cargo test -- --quiet
 
       # Feature-gated subcommands: the default `cargo test` above does not
       # compile them, so their tests run here.
       - name: feature tests (mcp)
-        run: soldr cargo test --features mcp --lib --test mcp_stdio mcp
+        run: soldr cargo test --features mcp --lib --test mcp_stdio mcp -- --quiet
 
   # Windows/macOS build gate: the library compiles on both through kernal-api
   # (audio capture, control signals, local IPC, desktop input). Required by
@@ -153,7 +145,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: zackees/setup-soldr@v0
+      - uses: forge-ci/setup-soldr@v0
       - name: Enable long dependency paths on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -173,21 +165,21 @@ jobs:
       - name: check with kernal-api audio
         run: soldr cargo check --features kernal-api --lib --keep-going
       - name: kernal-api capture tests
-        run: soldr cargo test --features kernal-api --lib audio::kernal_capture
+        run: soldr cargo test --features kernal-api --lib audio::kernal_capture -- --quiet
       - name: focus probe tests
-        run: 'soldr cargo test --features kernal-api --lib context::'
+        run: 'soldr cargo test --features kernal-api --lib context:: -- --quiet'
       - name: Windows hotkey tests
         if: runner.os == 'Windows'
-        run: soldr cargo test --features kernal-api --lib hotkey_windows
+        run: soldr cargo test --features kernal-api --lib hotkey_windows -- --quiet
       - name: Windows toast tests
         if: runner.os == 'Windows'
-        run: soldr cargo test --features kernal-api --lib windows_toast
+        run: soldr cargo test --features kernal-api --lib windows_toast -- --quiet
       - name: Windows clipboard tests
         if: runner.os == 'Windows'
-        run: soldr cargo test --features kernal-api --lib windows_clipboard
+        run: soldr cargo test --features kernal-api --lib windows_clipboard -- --quiet
       - name: Windows login item tests
         if: runner.os == 'Windows'
-        run: soldr cargo test --features kernal-api --lib windows_autostart
+        run: soldr cargo test --features kernal-api --lib windows_autostart -- --quiet
 
   # crates/voxtype-app (M6, egui): clippy, tests and a build on all three
   # OSes. The crate is a workspace member outside the root's default
@@ -202,13 +194,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # As in the clippy job: don't rely on the runner image's toolchain
-      # shipping clippy (ubuntu-latest stopped doing so).
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: zackees/setup-soldr@v0
+      - uses: forge-ci/setup-soldr@v0
       - name: Install dependencies
         if: runner.os == 'Linux'
         run: |
@@ -236,17 +222,17 @@ jobs:
       # toolchain. This does nothing where clippy already works.
       # Workaround for forge-ci/setup-soldr #673 (6bd89eb3); remove once
       # the fix ships.
-      - name: Ensure clippy in the soldr toolchain
+      - name: Ensure clippy and rustfmt in the soldr toolchain
         shell: bash
         run: |
           tc="${SETUP_SOLDR_TOOLCHAIN_CHANNEL:-stable}"
-          ok() { soldr rustup run "$tc" cargo-clippy --version; }
+          ok() { soldr rustup run "$tc" cargo-clippy --version && soldr rustup run "$tc" rustfmt --version; }
           ok && exit 0
-          soldr rustup component remove clippy --toolchain "$tc" || true
-          soldr rustup component add clippy --toolchain "$tc"
+          soldr rustup component remove clippy rustfmt --toolchain "$tc" || true
+          soldr rustup component add clippy rustfmt --toolchain "$tc"
           ok && exit 0
           soldr rustup toolchain uninstall "$tc"
-          soldr rustup toolchain install "$tc" --profile minimal --component clippy
+          soldr rustup toolchain install "$tc" --profile minimal --component clippy --component rustfmt
           ok
       - name: clippy
         run: soldr cargo clippy -p voxtype-app --all-targets --no-deps -- -D warnings
@@ -254,10 +240,10 @@ jobs:
         if: runner.os == 'Linux'
         run: soldr cargo clippy -p voxtype-app --features linux-tray --all-targets --no-deps -- -D warnings
       - name: test
-        run: soldr cargo test -p voxtype-app
+        run: soldr cargo test -p voxtype-app -- --quiet
       - name: test (linux-tray)
         if: runner.os == 'Linux'
-        run: soldr cargo test -p voxtype-app --features linux-tray
+        run: soldr cargo test -p voxtype-app --features linux-tray -- --quiet
       - name: build
         run: soldr cargo build -p voxtype-app
       # `cargo run` finds the binary wherever soldr put the target dir
@@ -296,9 +282,7 @@ jobs:
       TRY_SIGNING: ${{ github.event_name == 'push' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - uses: zackees/setup-soldr@v0
+      - uses: forge-ci/setup-soldr@v0
       - name: Windows build environment
         shell: pwsh
         # As in the kernal-api and desktop-app jobs.

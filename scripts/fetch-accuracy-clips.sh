@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch English clips for the eager accuracy harness (tests/eager_accuracy.rs).
+# Fetch English clips for the eager accuracy harness (tests/integration/eager_accuracy.rs).
 #
 # Downloads the 73 LibriSpeech dev-clean utterances in the public
 # hf-internal-testing/librispeech_asr_dummy set (LibriSpeech is CC BY 4.0),

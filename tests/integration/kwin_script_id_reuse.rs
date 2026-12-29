@@ -9,7 +9,6 @@
 //! and a script whose file reads back empty deletes itself when run. One
 //! simplification: unloading takes effect at once, where KWin's
 //! `deleteLater` lets the script hold its id and path a moment longer.
-#![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -341,7 +340,7 @@ impl Ping {
 /// Against the real compositor: make KWin reuse a live script's id with two
 /// throwaway scripts, then check ours still runs and the other survives.
 /// Needs a Plasma session:
-/// `soldr cargo test --test kwin_script_id_reuse -- --ignored`.
+/// `soldr cargo test --test integration kwin_script_id_reuse -- --ignored`.
 #[tokio::test]
 #[ignore = "needs a running KWin on the session bus"]
 async fn live_kwin_runs_our_script_when_its_id_is_reused() {
