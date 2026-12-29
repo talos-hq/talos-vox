@@ -6,10 +6,31 @@ default-members = ["."]
 
 [workspace.metadata.soldr.lint]
 steps = ["fmt", "clippy", "python"]
+extra = [
+    [
+        "uv",
+        "run",
+        "--no-project",
+        "--with",
+        "https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl",
+        "--with",
+        "pytest>=8.0",
+        "--with",
+        "PyYAML>=6.0",
+        "--with",
+        "types-PyYAML>=6.0",
+        "--with",
+        "jsonschema>=4.0",
+        "--with",
+        "types-jsonschema>=4.0",
+        "pyrighter",
+        "-p",
+        "pyproject.toml",
+    ],
+]
 
-[workspace.metadata.soldr.lint.python.pyrighter]
-version = "0.4.0"
-url = "https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl"
+[workspace.metadata.soldr.lint.python.basedpyright]
+mode = "off"
 
 [package]
 name = "voxtype"
