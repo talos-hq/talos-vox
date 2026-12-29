@@ -332,7 +332,7 @@ fn osd_binary_available() -> bool {
     }
     // Fall back to a PATH search for environments that install the
     // launchers somewhere unusual (Nix, Homebrew on macOS, dev shells).
-    if let Ok(path) = std::env::var("PATH") {
+    if let Some(path) = crate::env::EnvKey::Path.get_string() {
         for dir in path.split(':') {
             if dir.is_empty() {
                 continue;

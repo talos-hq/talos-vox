@@ -139,16 +139,22 @@ impl ToolHost for Host {
 
         // `record stop --wait --json` prints its outcome even when it exits
         // non-zero (empty = 3, timeout = 4, error = 1).
+        #[derive(serde::Deserialize)]
+        struct RecordStopOutcome {
+            status: Option<String>,
+            text: Option<String>,
+            message: Option<String>,
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let outcome: serde_json::Value = stdout
+        let outcome: RecordStopOutcome = stdout
             .lines()
             .rev()
             .find_map(|line| serde_json::from_str(line).ok())
             .ok_or_else(|| stderr_of(&output))?;
         Ok(Dictation {
-            status: outcome["status"].as_str().unwrap_or("error").to_string(),
-            text: outcome["text"].as_str().unwrap_or_default().to_string(),
-            message: outcome["message"].as_str().map(str::to_string),
+            status: outcome.status.unwrap_or_else(|| "error".to_string()),
+            text: outcome.text.unwrap_or_default(),
+            message: outcome.message,
             engine: self.config.engine.name().to_string(),
             model: self.config.model_name().to_string(),
             language: self.config.active_language().map(str::to_string),

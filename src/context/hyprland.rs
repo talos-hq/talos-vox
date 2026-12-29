@@ -1,7 +1,8 @@
 //! Hyprland: `hyprctl activewindow -j`.
 
-use super::{non_empty, run, AppContext, FocusProbe};
-use serde_json::Value;
+use serde::Deserialize;
+
+use super::{non_empty_str, run, AppContext, FocusProbe};
 
 pub(super) struct Hyprland;
 
@@ -15,13 +16,21 @@ impl FocusProbe for Hyprland {
     }
 }
 
+#[derive(Deserialize)]
+struct HyprlandActiveWindow {
+    class: Option<String>,
+    #[serde(rename = "initialClass")]
+    initial_class: Option<String>,
+    title: Option<String>,
+}
+
 /// Parse `hyprctl activewindow -j`. An empty workspace answers `{}`.
 pub(super) fn parse(json: &str) -> Option<AppContext> {
-    let v: Value = serde_json::from_str(json).ok()?;
-    let app_id = non_empty(v.get("class")).or_else(|| non_empty(v.get("initialClass")))?;
+    let window: HyprlandActiveWindow = serde_json::from_str(json).ok()?;
+    let app_id = non_empty_str(window.class).or_else(|| non_empty_str(window.initial_class))?;
     Some(AppContext {
         app_id,
-        title: non_empty(v.get("title")),
+        title: non_empty_str(window.title),
         source: "hyprland",
     })
 }

@@ -12,9 +12,10 @@ fn get_user_config_dir() -> PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(|| {
-            std::env::var("HOME")
+            crate::env::EnvKey::Home
+                .get_string()
                 .map(|h| PathBuf::from(h).join(".config"))
-                .unwrap_or_else(|_| PathBuf::from(".config"))
+                .unwrap_or_else(|| PathBuf::from(".config"))
         })
 }
 

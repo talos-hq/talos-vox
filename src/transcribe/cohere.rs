@@ -542,7 +542,7 @@ impl Transcriber for CohereTranscriber {
 // ---------------------------------------------------------------------------
 
 fn resolve_model_path(name: &str) -> Result<PathBuf, TranscribeError> {
-    if let Ok(env) = std::env::var("VOXTYPE_COHERE_MODEL_DIR") {
+    if let Some(env) = crate::env::EnvKey::VoxtypeCohereModelDir.get_string() {
         return Ok(PathBuf::from(env));
     }
     Ok(crate::config::Config::models_dir().join(name))

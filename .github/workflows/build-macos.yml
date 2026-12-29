@@ -488,10 +488,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify all required jobs succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          set -e
-          build='${{ needs.build.result }}'
-          manifests='${{ needs.package-manifests.result }}'
+          set -euo pipefail
+          build=$(jq -r '.build.result // "missing"' <<<"$NEEDS_JSON")
+          manifests=$(jq -r '."package-manifests".result // "missing"' <<<"$NEEDS_JSON")
           echo "build: $build"
           echo "package-manifests: $manifests"
           if [[ "$build" != success ]]; then

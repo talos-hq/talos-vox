@@ -39,6 +39,7 @@ if (( NO_CACHE == 0 && FIX_MODE == 0 )) && command -v zccache >/dev/null 2>&1; t
         --root "${REPO_ROOT}" \
         --ext rs \
         --ext toml \
+        --ext py \
         --ext sh \
         --ext yml \
         --ext yaml \

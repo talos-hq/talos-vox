@@ -610,9 +610,9 @@ fn enumerate_occupied_keys(_comp: Compositor) -> std::collections::HashSet<Strin
     // candidates than to clash with a user's existing binding because we
     // assumed the wrong compositor.
     let mut out = std::collections::HashSet::new();
-    let home = match std::env::var("HOME") {
-        Ok(h) => PathBuf::from(h),
-        Err(_) => return out,
+    let home = match crate::env::EnvKey::Home.get_string() {
+        Some(h) => PathBuf::from(h),
+        None => return out,
     };
     enumerate_hyprland_keys(&home, &mut out);
     enumerate_sway_keys(&home, &mut out);
@@ -797,9 +797,9 @@ fn canonicalize_niri(combo: &str) -> String {
 
 pub fn detect() -> Vec<Binding> {
     let mut out = Vec::new();
-    let home = match std::env::var("HOME") {
-        Ok(h) => PathBuf::from(h),
-        Err(_) => return out,
+    let home = match crate::env::EnvKey::Home.get_string() {
+        Some(h) => PathBuf::from(h),
+        None => return out,
     };
 
     detect_hyprland(&home, &mut out);

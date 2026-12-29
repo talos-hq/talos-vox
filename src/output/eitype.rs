@@ -69,7 +69,7 @@ impl EitypeOutput {
         if let Some(ref layout) = xkb_layout {
             tracing::debug!("eitype: using keyboard layout '{}'", layout);
         }
-        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let current_desktop = crate::env::EnvKey::XdgCurrentDesktop.get_string();
         let effective_type_delay_ms =
             effective_type_delay_ms(type_delay_ms, current_desktop.as_deref());
         if effective_type_delay_ms != type_delay_ms {
@@ -285,7 +285,7 @@ mod tests {
     fn test_new() {
         let output = EitypeOutput::new(false, None, 0, 0, false, None, None);
         assert!(!output.auto_submit);
-        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let current_desktop = crate::env::EnvKey::XdgCurrentDesktop.get_string();
         assert_eq!(
             output.type_delay_ms,
             effective_type_delay_ms(0, current_desktop.as_deref())
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn test_new_with_pre_type_delay() {
         let output = EitypeOutput::new(false, None, 0, 200, false, None, None);
-        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let current_desktop = crate::env::EnvKey::XdgCurrentDesktop.get_string();
         assert_eq!(
             output.type_delay_ms,
             effective_type_delay_ms(0, current_desktop.as_deref())

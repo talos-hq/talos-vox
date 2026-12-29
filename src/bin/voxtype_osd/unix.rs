@@ -76,8 +76,8 @@ pub(crate) fn main() -> ExitCode {
     // Resolve preference: CLI > env > config file > default.
     let preferred = cli_frontend
         .or_else(|| {
-            env::var("VOXTYPE_OSD_FRONTEND")
-                .ok()
+            voxtype::env::EnvKey::VoxtypeOsdFrontend
+                .get_string()
                 .and_then(|s| OsdFrontend::parse_str(&s))
         })
         .unwrap_or_else(|| load_frontend_from_config(config_path.as_deref()));
@@ -112,9 +112,7 @@ pub(crate) fn main() -> ExitCode {
     // Build the final argv. If the supervisor invoked us AND we're
     // dispatching to the Quickshell launcher, append `--no-daemonize` so
     // qs stays attached to its child slot for `kill_on_drop`.
-    let supervised = env::var("VOXTYPE_OSD_SUPERVISED")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let supervised = voxtype::env::EnvKey::VoxtypeOsdSupervised.flag();
     let final_args = build_child_args(chosen.frontend, supervised, &rest);
 
     // Hand off. exec replaces this process so the child inherits stdin,

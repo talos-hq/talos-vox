@@ -37,11 +37,13 @@ pub fn cuda_devices_hidden(value: Option<&str>) -> bool {
 
 /// [`cuda_devices_hidden`] for this process's environment.
 pub fn cuda_hidden_by_env() -> bool {
-    match std::env::var("CUDA_VISIBLE_DEVICES") {
-        Ok(value) => cuda_devices_hidden(Some(&value)),
-        Err(std::env::VarError::NotPresent) => false,
-        // Not UTF-8, so not a device list CUDA can parse either.
-        Err(std::env::VarError::NotUnicode(_)) => true,
+    match crate::env::EnvKey::CudaVisibleDevices.get_os() {
+        None => false,
+        Some(raw) => match raw.into_string() {
+            Ok(value) => cuda_devices_hidden(Some(&value)),
+            // Not UTF-8, so not a device list CUDA can parse either.
+            Err(_) => true,
+        },
     }
 }
 

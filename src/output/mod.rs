@@ -73,12 +73,12 @@ pub fn find_ydotool_socket() -> Option<PathBuf> {
         let mut paths = Vec::new();
 
         // 1. Explicit env override
-        if let Ok(val) = std::env::var("YDOTOOL_SOCKET") {
+        if let Some(val) = crate::env::EnvKey::YdotoolSocket.get_string() {
             paths.push(PathBuf::from(val));
         }
 
         // 2. XDG_RUNTIME_DIR (ydotool CLI default)
-        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if let Some(xdg) = crate::env::EnvKey::XdgRuntimeDir.get_string() {
             paths.push(PathBuf::from(xdg).join(".ydotool_socket"));
         }
 

@@ -66,7 +66,7 @@ const SHARED_SUBDIR: &str = "voxtype-shared";
 /// Returns `$XDG_DATA_HOME/voxtype/quickshell` if `XDG_DATA_HOME` is set
 /// and non-empty, otherwise `~/.local/share/voxtype/quickshell`.
 pub fn default_target_dir() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+    if let Some(xdg) = crate::env::EnvKey::XdgDataHome.get_string() {
         if !xdg.is_empty() {
             return PathBuf::from(xdg).join(QUICKSHELL_SUBDIR);
         }
@@ -87,7 +87,7 @@ pub fn resolve_source_dir(cli_source: Option<&Path>) -> Option<PathBuf> {
             return Some(p.to_path_buf());
         }
     }
-    if let Ok(env_path) = env::var("VOXTYPE_QUICKSHELL_SOURCE_DIR") {
+    if let Some(env_path) = crate::env::EnvKey::VoxtypeQuickshellSourceDir.get_string() {
         if !env_path.is_empty() {
             let p = PathBuf::from(env_path);
             if is_valid_source(&p) {
@@ -223,7 +223,7 @@ pub fn resolve_bridge_source(cli_bridge: Option<&Path>) -> Option<BridgeSource> 
             return Some(BridgeSource::Path(p.to_path_buf()));
         }
     }
-    if let Ok(env_path) = env::var("VOXTYPE_AUDIO_BRIDGE_BINARY") {
+    if let Some(env_path) = crate::env::EnvKey::VoxtypeAudioBridgeBinary.get_string() {
         if !env_path.is_empty() {
             let p = PathBuf::from(env_path);
             if p.is_file() {
@@ -266,7 +266,7 @@ pub fn resolve_bridge_source(cli_bridge: Option<&Path>) -> Option<BridgeSource> 
 /// Honors `$XDG_BIN_HOME` when set (per the user-dirs spec), otherwise
 /// falls back to `~/.local/bin/`.
 pub fn default_bridge_target() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_BIN_HOME") {
+    if let Some(xdg) = crate::env::EnvKey::XdgBinHome.get_string() {
         if !xdg.is_empty() {
             return PathBuf::from(xdg).join(BRIDGE_BIN_NAME);
         }

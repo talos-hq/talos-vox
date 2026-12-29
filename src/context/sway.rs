@@ -1,7 +1,8 @@
 //! Sway: the focused node of `swaymsg -t get_tree`.
 
-use super::{non_empty, run, AppContext, FocusProbe};
-use serde_json::Value;
+use serde::Deserialize;
+
+use super::{non_empty_str, run, AppContext, FocusProbe};
 
 pub(super) struct Sway;
 
@@ -15,26 +16,46 @@ impl FocusProbe for Sway {
     }
 }
 
+#[derive(Deserialize)]
+struct SwayWindowProperties {
+    class: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SwayNode {
+    #[serde(default)]
+    focused: bool,
+    app_id: Option<String>,
+    name: Option<String>,
+    window_properties: Option<SwayWindowProperties>,
+    #[serde(default)]
+    nodes: Vec<SwayNode>,
+    #[serde(default)]
+    floating_nodes: Vec<SwayNode>,
+}
+
+impl SwayNode {
+    fn focused(&self) -> Option<&Self> {
+        if self.focused {
+            return Some(self);
+        }
+        self.nodes
+            .iter()
+            .chain(self.floating_nodes.iter())
+            .find_map(Self::focused)
+    }
+}
+
 /// Parse `swaymsg -t get_tree`: the focused leaf's `app_id` (Wayland) or
 /// `window_properties.class` (Xwayland).
 pub(super) fn parse(json: &str) -> Option<AppContext> {
-    fn focused(node: &Value) -> Option<&Value> {
-        if node.get("focused").and_then(Value::as_bool) == Some(true) {
-            return Some(node);
-        }
-        ["nodes", "floating_nodes"]
-            .iter()
-            .filter_map(|k| node.get(*k).and_then(Value::as_array))
-            .flatten()
-            .find_map(focused)
-    }
-    let tree: Value = serde_json::from_str(json).ok()?;
-    let node = focused(&tree)?;
-    let app_id = non_empty(node.get("app_id"))
-        .or_else(|| non_empty(node.pointer("/window_properties/class")))?;
+    let tree: SwayNode = serde_json::from_str(json).ok()?;
+    let node = tree.focused()?;
+    let app_id = non_empty_str(node.app_id.clone())
+        .or_else(|| non_empty_str(node.window_properties.as_ref()?.class.clone()))?;
     Some(AppContext {
         app_id,
-        title: non_empty(node.get("name")),
+        title: non_empty_str(node.name.clone()),
         source: "sway",
     })
 }
