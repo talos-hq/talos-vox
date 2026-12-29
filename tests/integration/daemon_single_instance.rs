@@ -8,8 +8,6 @@
 //! with its own PID and owns a listening audio socket, so no model, audio
 //! device, or compositor is needed.
 
-#![cfg(unix)]
-
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
 
@@ -35,17 +33,19 @@ fn refused_second_instance_leaves_the_running_daemons_state_alone() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_voxtype"))
-        .arg("daemon")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_voxtype"));
+    cmd.arg("daemon")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home.path())
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("XDG_CONFIG_HOME", home.path().join("config"))
         .env("XDG_DATA_HOME", home.path().join("data"))
-        .env("XDG_CACHE_HOME", home.path().join("cache"))
-        .output()
-        .unwrap();
+        .env("XDG_CACHE_HOME", home.path().join("cache"));
+    if let Some(ld_path) = std::env::var_os("LD_LIBRARY_PATH") {
+        cmd.env("LD_LIBRARY_PATH", ld_path);
+    }
+    let output = cmd.output().unwrap();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "second instance must refuse");

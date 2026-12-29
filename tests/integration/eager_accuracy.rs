@@ -18,7 +18,7 @@
 //! ```text
 //! scripts/fetch-accuracy-clips.sh /tmp/voxtype-clips
 //! VOXTYPE_ACCURACY_CLIPS=/tmp/voxtype-clips \
-//!   soldr cargo test --release --features parakeet --test eager_accuracy -- --ignored --nocapture
+//!   soldr cargo test --release --features parakeet --test integration eager_accuracy -- --ignored --nocapture
 //! ```
 //!
 //! `VOXTYPE_EAGER_CHUNK_SECS` sets the chunk length (default 5, the config
@@ -27,7 +27,6 @@
 //! `parakeet-tdt-0.6b-v2` (download it with `voxtype setup`). The test fails
 //! if one-pass is not at least as accurate as chunked, which would mean the
 //! daemon's preference for one pass had stopped paying for itself.
-#![cfg(feature = "parakeet")]
 
 use std::path::Path;
 use std::time::Instant;

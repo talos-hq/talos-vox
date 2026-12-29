@@ -4,6 +4,9 @@ members = ["xtask", "crates/voxtype-app"]
 # Build it with `soldr cargo build -p voxtype-app`.
 default-members = ["."]
 
+[workspace.metadata.soldr.lint]
+steps = ["fmt", "clippy"]
+
 [package]
 name = "voxtype"
 version = "1.1.1"
@@ -292,12 +295,59 @@ clap_mangen = "0.2"
 dirs = "5.0"
 
 [profile.release]
-lto = true
+# Thin LTO links 2-3x faster in CI & Nix builds while keeping full-crate
+# optimization; release tags can override with CARGO_PROFILE_RELEASE_LTO=fat.
+lto = "thin"
 strip = true
 opt-level = 3
 
 [profile.dev]
-opt-level = 1  # Faster dev builds, whisper still usable
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.test]
+opt-level = 0
+debug = "line-tables-only"
+
+# Keep hot audio/crypto/regex/SQLite/Whisper dependencies optimized in dev and
+# test builds while keeping workspace crate compilation fast at opt-level = 0.
+[profile.dev.package.whisper-rs]
+opt-level = 3
+[profile.dev.package.whisper-rs-sys]
+opt-level = 3
+[profile.dev.package.rusqlite]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.rubato]
+opt-level = 3
+[profile.dev.package.hound]
+opt-level = 2
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.test.package.whisper-rs]
+opt-level = 3
+[profile.test.package.whisper-rs-sys]
+opt-level = 3
+[profile.test.package.rusqlite]
+opt-level = 2
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+[profile.test.package.sha2]
+opt-level = 3
+[profile.test.package.regex]
+opt-level = 2
+[profile.test.package.rubato]
+opt-level = 3
+[profile.test.package.hound]
+opt-level = 2
+[profile.test.package.rustfft]
+opt-level = 3
 
 [[bin]]
 name = "voxtype"
@@ -342,6 +392,15 @@ path = "src/bin/voxtype_osd_quickshell.rs"
 [[bin]]
 name = "voxtype-mirror-registry"
 path = "src/bin/voxtype_mirror_registry.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[[test]]
+name = "mcp_stdio"
+path = "tests/mcp_stdio.rs"
+required-features = ["mcp"]
 
 [[example]]
 name = "inspect_cohere_onnx"

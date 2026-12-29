@@ -156,6 +156,10 @@
             # Build with specified features
             buildFeatures = features;
 
+            # CI's `test` job already runs the full Rust test suite; skip
+            # linking release test binaries inside the Nix build derivation.
+            doCheck = false;
+
             # Ensure reproducible builds targeting AVX2-capable CPUs (x86-64-v3)
             # This matches the portable AVX2 binaries we ship for other distros
             RUSTFLAGS = pkgs.lib.optionalString (system == "x86_64-linux")

@@ -38,6 +38,9 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
       - name: nix build .#${{ matrix.package }}
         run: nix build .#${{ matrix.package }} --print-build-logs --no-link
 
