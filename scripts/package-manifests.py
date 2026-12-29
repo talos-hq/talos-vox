@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import urllib.request
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import cast
 
 from _env import EnvKey, child_env
 
@@ -59,7 +61,7 @@ ZERO_SHA = "0" * 64
 PLACEHOLDER = re.compile(r"@[A-Z0-9_]+@")
 
 
-class ManifestType(str, Enum):
+class ManifestType(Enum):
     """Supported WinGet manifest kinds."""
 
     VERSION = "version"
@@ -67,6 +69,11 @@ class ManifestType(str, Enum):
     DEFAULT_LOCALE = "defaultLocale"
     LOCALE = "locale"
     SINGLETON = "singleton"
+
+
+def manifest_type_wire(kind: ManifestType) -> str:  # pyrighter: edge
+    """Edge-only serializer for `ManifestType` wire values."""
+    return kind.value
 
 
 EXPECTED_MULTI_FILE_TYPES: tuple[ManifestType, ...] = (
@@ -119,7 +126,7 @@ class WinGetManifest:
     default_locale: str | None
     package_locale: str | None
     has_schema_header: bool
-    raw: dict[str, object]
+    raw_text: str
 
     def expected_filename(self) -> str:
         pkg = self.identity.package_identifier
@@ -132,12 +139,20 @@ class WinGetManifest:
         return pkg
 
 
-def _optional_str(mapping: dict[str, object], key: str) -> str | None:
+@dataclass(frozen=True)
+class ManifestParseResult:
+    """Result of parsing one WinGet YAML manifest file."""
+
+    manifest: WinGetManifest | None
+    errors: tuple[str, ...]
+
+
+def _optional_str(mapping: dict[str, object], key: str) -> str | None:  # pyrighter: edge
     value = mapping.get(key)
     return value if isinstance(value, str) else None
 
 
-def parse_winget_manifest(path: Path) -> tuple[WinGetManifest | None, list[str]]:
+def parse_winget_manifest(path: Path) -> ManifestParseResult:  # pyrighter: edge
     """Parse one WinGet YAML manifest into a typed [`WinGetManifest`]."""
     import yaml
 
@@ -146,18 +161,28 @@ def parse_winget_manifest(path: Path) -> tuple[WinGetManifest | None, list[str]]
     # which quote every value that could be read as another type.
     loaded: object = yaml.safe_load(text)
     if not isinstance(loaded, dict):
-        return None, [f"{path}: expected YAML mapping at root"]
-    doc: dict[str, object] = {str(k): v for k, v in loaded.items()}
+        return ManifestParseResult(
+            manifest=None, errors=(f"{path}: expected YAML mapping at root",)
+        )
+    doc: dict[str, object] = {str(k): v for k, v in cast(dict[object, object], loaded).items()}
 
     raw_type = doc.get("ManifestType")
+    if not isinstance(raw_type, str):
+        return ManifestParseResult(
+            manifest=None, errors=(f"{path}: unknown ManifestType {raw_type!r}",)
+        )
     try:
         manifest_type = ManifestType(raw_type)
     except ValueError:
-        return None, [f"{path}: unknown ManifestType {raw_type!r}"]
+        return ManifestParseResult(
+            manifest=None, errors=(f"{path}: unknown ManifestType {raw_type!r}",)
+        )
 
     manifest_version = _optional_str(doc, "ManifestVersion")
     if not manifest_version:
-        return None, [f"{path}: missing string ManifestVersion"]
+        return ManifestParseResult(
+            manifest=None, errors=(f"{path}: missing string ManifestVersion",)
+        )
 
     identity = WinGetIdentity(
         package_identifier=_optional_str(doc, "PackageIdentifier") or "",
@@ -171,9 +196,9 @@ def parse_winget_manifest(path: Path) -> tuple[WinGetManifest | None, list[str]]
         default_locale=_optional_str(doc, "DefaultLocale"),
         package_locale=_optional_str(doc, "PackageLocale"),
         has_schema_header=text.startswith("# yaml-language-server: $schema="),
-        raw=doc,
+        raw_text=text,
     )
-    return manifest, []
+    return ManifestParseResult(manifest=manifest, errors=())
 
 
 def sha256(path: Path) -> str:
@@ -245,34 +270,41 @@ def render(args: argparse.Namespace) -> int:
     return 0
 
 
-def load_schema(kind: ManifestType, version: str, cache: Path) -> dict[str, object]:
-    path = cache / f"manifest.{kind.value}.{version}.json"
+def validate_winget_schema(manifest: WinGetManifest, cache: Path) -> list[str]:  # pyrighter: edge
+    """Validate one WinGet manifest against Microsoft's Draft7 JSON schema."""
+    import jsonschema
+    import yaml
+
+    kind_wire = manifest_type_wire(manifest.manifest_type)
+    version = manifest.identity.manifest_version
+    path = cache / f"manifest.{kind_wire}.{version}.json"
     if not path.exists():
-        url = SCHEMA_URL.format(commit=SCHEMA_COMMIT, ver=version, kind=kind.value)
+        url = SCHEMA_URL.format(commit=SCHEMA_COMMIT, ver=version, kind=kind_wire)
         with urllib.request.urlopen(url, timeout=30) as resp:
             path.write_bytes(resp.read())
-    loaded: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict):
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(schema, dict):
         raise SystemExit(f"schema {path} is not a JSON object")
-    return {str(k): v for k, v in loaded.items()}
+    instance = yaml.safe_load(manifest.raw_text)
+    validator = jsonschema.Draft7Validator(schema)
+    errors: list[str] = []
+    for err in sorted(validator.iter_errors(instance), key=lambda e: list(e.path)):
+        where = "/".join(str(p) for p in err.path) or "(root)"
+        errors.append(f"{manifest.path.name}: {where}: {err.message}")
+    return errors
 
 
 def validate_winget(manifests: list[Path], cache: Path) -> list[str]:
-    import jsonschema
-
     errors: list[str] = []
     parsed: list[WinGetManifest] = []
     for path in manifests:
-        manifest, parse_errors = parse_winget_manifest(path)
-        if parse_errors or manifest is None:
-            errors.extend(parse_errors)
+        result = parse_winget_manifest(path)
+        if result.errors or result.manifest is None:
+            errors.extend(result.errors)
             continue
+        manifest = result.manifest
         parsed.append(manifest)
-        schema = load_schema(manifest.manifest_type, manifest.identity.manifest_version, cache)
-        validator = jsonschema.Draft7Validator(schema)
-        for err in sorted(validator.iter_errors(manifest.raw), key=lambda e: list(e.path)):
-            where = "/".join(str(p) for p in err.path) or "(root)"
-            errors.append(f"{path.name}: {where}: {err.message}")
+        errors.extend(validate_winget_schema(manifest, cache))
         if not manifest.has_schema_header:
             errors.append(f"{path.name}: missing the yaml-language-server schema header")
 
@@ -283,18 +315,20 @@ def validate_winget(manifests: list[Path], cache: Path) -> list[str]:
         errors.append(
             f"manifests disagree on identifier/version/schema: {sorted(map(str, identities))}"
         )
-    types = tuple(sorted((m.manifest_type for m in parsed), key=lambda t: t.value))
+    types = tuple(sorted((m.manifest_type for m in parsed), key=manifest_type_wire))
     if types != EXPECTED_MULTI_FILE_TYPES:
-        errors.append(
-            f"expected version + installer + defaultLocale manifests, got {[t.value for t in types]}"
-        )
+        got = [manifest_type_wire(t) for t in types]
+        errors.append(f"expected version + installer + defaultLocale manifests, got {got}")
     locales = {
         m.package_locale
         for m in parsed
         if m.manifest_type is ManifestType.DEFAULT_LOCALE and m.package_locale is not None
     }
     for manifest in parsed:
-        if manifest.manifest_type is ManifestType.VERSION and manifest.default_locale not in locales:
+        if (
+            manifest.manifest_type is ManifestType.VERSION
+            and manifest.default_locale not in locales
+        ):
             errors.append(
                 f"{manifest.path.name}: DefaultLocale {manifest.default_locale} has no defaultLocale manifest"
             )
@@ -308,7 +342,11 @@ def validate_cask(cask: Path) -> list[str]:
     brew = shutil.which("brew")
     if brew:
         # brew only lints casks that live in a tap, so stage a throwaway one.
-        repo = Path(subprocess.check_output([brew, "--repository"], text=True).strip())
+        repo = Path(
+            subprocess.check_output(
+                [brew, "--repository"], text=True, encoding="utf-8", errors="replace"
+            ).strip()
+        )
         tap = repo / "Library/Taps" / TAP.split("/")[0] / f"homebrew-{TAP.split('/')[1]}-validate"
         if tap.exists():
             shutil.rmtree(tap)
@@ -330,24 +368,41 @@ def validate_cask(cask: Path) -> list[str]:
             # full. An older brew without `brew trust` has no such gate, and if
             # trust really was needed the audit below fails anyway.
             print(f"+ brew trust --cask {name}", flush=True)
-            r = subprocess.run([brew, "trust", "--cask", name], env=env, capture_output=True, text=True)
+            r = subprocess.run(
+                [brew, "trust", "--cask", name],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             trusted = r.returncode == 0
             if not trusted:
                 why = (r.stderr.strip().splitlines() or ["no output"])[-1]
-                print(f"::warning::brew trust --cask {name} failed ({why}); this brew may predate tap trust")
+                print(
+                    f"::warning::brew trust --cask {name} failed ({why}); this brew may predate tap trust"
+                )
             for cmd in (["style", "--cask", name], ["audit", "--cask", "--strict", name]):
-                print("+ brew " + " ".join(cmd), flush=True)
+                print(f"+ brew {shlex.join(cmd)}", flush=True)
                 if subprocess.run([brew, *cmd], env=env).returncode != 0:
                     errors.append(f"brew {cmd[0]} failed on {cask}")
         finally:
             if trusted:
-                subprocess.run([brew, "untrust", "--cask", name], env=env, stdout=subprocess.DEVNULL)
+                subprocess.run(
+                    [brew, "untrust", "--cask", name], env=env, stdout=subprocess.DEVNULL
+                )
             shutil.rmtree(tap, ignore_errors=True)
         return errors
     ruby = shutil.which("ruby")
     if ruby:
         print("Homebrew not installed: syntax check only (ruby -c)")
-        r = subprocess.run([ruby, "-c", str(cask)], capture_output=True, text=True)
+        r = subprocess.run(
+            [ruby, "-c", str(cask)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         return [] if r.returncode == 0 else [f"ruby -c {cask}: {r.stderr.strip()}"]
     print("::warning::neither brew nor ruby is installed: the cask was not checked")
     return []
@@ -360,7 +415,11 @@ def validate(args: argparse.Namespace) -> int:
     manifests_dirs = sorted({p.parent for p in root.glob("winget/manifests/**/*.yaml")})
     if not casks and not manifests_dirs:
         raise SystemExit(f"nothing to validate under {root}")
-    cache = Path(args.schema_cache) if args.schema_cache else Path(tempfile.mkdtemp(prefix="winget-schemas-"))
+    cache = (
+        Path(args.schema_cache)
+        if args.schema_cache
+        else Path(tempfile.mkdtemp(prefix="winget-schemas-"))
+    )
     cache.mkdir(parents=True, exist_ok=True)
     for cask in casks:
         print(f"cask: {cask}")
@@ -375,13 +434,17 @@ def validate(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("render", help="fill the templates from release artifacts")
     r.add_argument("--version", required=True)
     r.add_argument("--repo", default=DEFAULT_REPO)
     r.add_argument("--dmg", help="the macOS DMG (voxtype-VERSION-macos-universal.dmg)")
-    r.add_argument("--windows-installer", help="the Windows installer (voxtype-VERSION-windows-x64-setup.exe)")
+    r.add_argument(
+        "--windows-installer", help="the Windows installer (voxtype-VERSION-windows-x64-setup.exe)"
+    )
     r.add_argument("--dry-run", action="store_true", help="zero checksums for missing artifacts")
     r.add_argument("--out", required=True)
     r.set_defaults(func=render)

@@ -33,7 +33,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use crate::env::{self, EnvKey};
 
 /// The focused application.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -86,10 +86,8 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     reader.join().ok()?
 }
 
-fn non_empty(v: Option<&Value>) -> Option<String> {
-    v.and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn non_empty_str(s: Option<String>) -> Option<String> {
+    s.filter(|value| !value.is_empty())
 }
 
 /// A way to ask "which application has focus" on one kind of session.
@@ -116,14 +114,14 @@ pub struct Session {
 
 impl Session {
     pub fn from_env() -> Self {
-        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        let key_non_empty = |k: EnvKey| k.get_os().is_some_and(|v| !v.is_empty());
         Self {
-            hyprland: set("HYPRLAND_INSTANCE_SIGNATURE"),
-            sway: set("SWAYSOCK"),
-            wayland: set("WAYLAND_DISPLAY"),
-            x11_display: set("DISPLAY"),
-            session_type: std::env::var("XDG_SESSION_TYPE").ok(),
-            desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
+            hyprland: key_non_empty(EnvKey::HyprlandInstanceSignature),
+            sway: env::get_named_os("SWAYSOCK").is_some_and(|v| !v.is_empty()),
+            wayland: key_non_empty(EnvKey::WaylandDisplay),
+            x11_display: key_non_empty(EnvKey::Display),
+            session_type: EnvKey::XdgSessionType.get_string(),
+            desktop: EnvKey::XdgCurrentDesktop.get_string(),
         }
     }
 }

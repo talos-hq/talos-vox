@@ -366,9 +366,23 @@ fn await_transcription(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SidecarCompletionRecord {
+    status: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct RecordJsonReport<'a> {
+    status: &'a str,
+    text: &'a str,
+    chars: usize,
+    message: Option<&'a str>,
+}
+
 /// Turn a sidecar body into an outcome, reading the transcript when there is one.
 fn finish(transcript: &Path, sidecar_body: &str) -> WaitOutcome {
-    let parsed: serde_json::Value = match serde_json::from_str(sidecar_body.trim()) {
+    let parsed: SidecarCompletionRecord = match serde_json::from_str(sidecar_body.trim()) {
         Ok(value) => value,
         Err(e) => {
             return WaitOutcome {
@@ -379,15 +393,8 @@ fn finish(transcript: &Path, sidecar_body: &str) -> WaitOutcome {
         }
     };
 
-    let status = parsed
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("error")
-        .to_string();
-    let message = parsed
-        .get("message")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let status = parsed.status.unwrap_or_else(|| "error".to_string());
+    let message = parsed.message;
 
     let text = if status == "ok" {
         std::fs::read_to_string(transcript)
@@ -407,13 +414,15 @@ fn finish(transcript: &Path, sidecar_body: &str) -> WaitOutcome {
 /// Print the outcome: one JSON object, or the transcript on stdout.
 fn report_outcome(outcome: &WaitOutcome, as_json: bool) {
     if as_json {
-        let body = serde_json::json!({
-            "status": outcome.status,
-            "text": outcome.text,
-            "chars": outcome.text.chars().count(),
-            "message": outcome.message,
-        });
-        println!("{}", body);
+        let report = RecordJsonReport {
+            status: &outcome.status,
+            text: &outcome.text,
+            chars: outcome.text.chars().count(),
+            message: outcome.message.as_deref(),
+        };
+        if let Ok(body) = serde_json::to_string(&report) {
+            println!("{}", body);
+        }
         return;
     }
 

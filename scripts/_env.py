@@ -93,7 +93,9 @@ def child_env(
     return result
 
 
-def pop_key(key: EnvKey, target: MutableMapping[str, str] | None = None) -> MutableMapping[str, str]:
+def pop_key(
+    key: EnvKey, target: MutableMapping[str, str] | None = None
+) -> MutableMapping[str, str]:
     """Remove `key` from `target` (or `os.environ` when `target` is None)."""
     mapping: MutableMapping[str, str] = os.environ if target is None else target
     mapping.pop(key.value, None)

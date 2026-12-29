@@ -198,9 +198,10 @@ fn write_style_file(path: &Path, json: &str) -> Result<(), VoxtypeError> {
 }
 
 fn runtime_dir() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR")
+    crate::env::EnvKey::XdgRuntimeDir
+        .get_string()
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("voxtype")
 }
 
@@ -280,7 +281,7 @@ fn package_roots_with_system(system_dir: &Path) -> Vec<PathBuf> {
 pub(crate) fn user_then_system_roots(subdir: &str, system_dir: &Path) -> Vec<PathBuf> {
     let rel = Path::new("voxtype").join(subdir);
     let mut roots = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+    if let Some(xdg) = crate::env::EnvKey::XdgConfigHome.get_string() {
         if !xdg.is_empty() {
             roots.push(PathBuf::from(xdg).join(&rel));
         }
@@ -288,7 +289,7 @@ pub(crate) fn user_then_system_roots(subdir: &str, system_dir: &Path) -> Vec<Pat
     if let Some(home) = dirs::home_dir() {
         roots.push(home.join(".config").join(&rel));
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+    if let Some(xdg) = crate::env::EnvKey::XdgDataHome.get_string() {
         if !xdg.is_empty() {
             roots.push(PathBuf::from(xdg).join(&rel));
         }

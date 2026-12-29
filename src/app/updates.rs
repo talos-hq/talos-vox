@@ -2,6 +2,14 @@
 //! GitHub release. One-shot startup-time call, so we hit the API directly
 //! rather than caching.
 
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct GitHubLatestRelease {
+    tag_name: Option<String>,
+    body: Option<String>,
+}
+
 /// Check for updates by comparing version with GitHub releases
 pub(crate) async fn check_for_updates() -> anyhow::Result<()> {
     let current = env!("CARGO_PKG_VERSION");
@@ -23,8 +31,8 @@ pub(crate) async fn check_for_updates() -> anyhow::Result<()> {
 
     match result {
         Ok(resp) => {
-            let release: serde_json::Value = resp.into_json()?;
-            if let Some(tag) = release["tag_name"].as_str() {
+            let release: GitHubLatestRelease = resp.into_json()?;
+            if let Some(tag) = release.tag_name.as_deref() {
                 let latest = tag.trim_start_matches('v');
 
                 // Compare versions using semver
@@ -45,7 +53,7 @@ pub(crate) async fn check_for_updates() -> anyhow::Result<()> {
                     println!("Website:  https://voxtype.io/download");
 
                     // Show release notes excerpt if available
-                    if let Some(body) = release["body"].as_str() {
+                    if let Some(body) = release.body.as_deref() {
                         let summary: String = body.lines().take(5).collect::<Vec<_>>().join("\n");
                         if !summary.is_empty() {
                             println!("\nRelease notes:");

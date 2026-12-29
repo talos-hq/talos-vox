@@ -33,7 +33,7 @@ use crate::osd::visual::{Color, Palette};
 
 /// Candidate Omarchy "current theme" directories, ordered newest to oldest.
 pub fn omarchy_theme_dirs() -> Option<Vec<PathBuf>> {
-    let home = std::env::var_os("HOME")?;
+    let home = crate::env::EnvKey::Home.get_os()?;
     let home = PathBuf::from(home);
     Some(vec![
         home.join(".local/state/omarchy/current/theme"),

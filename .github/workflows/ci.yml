@@ -20,33 +20,43 @@ on:
 # ruleset requires only the `ci-success` aggregator at the bottom.
 
 jobs:
-  # Runner selection for the heavy Linux jobs (clippy, test). pool-select
-  # (forge-ci/ci.yml actions/pool-select) reads the forge pool's tokenless
-  # status endpoint and answers with the repository variable
-  # FORGE_POOL_LABELS (the self-hosted Dell pool, Ubuntu 26.04 image) when
-  # the pool has an idle matching runner and the event is trusted: push,
-  # merge_group, workflow_dispatch, or a pull request from this repository.
-  # Fork pull requests, an unset variable, or any error give ubuntu-latest.
-  # The selector itself runs on forge-quick (vars.FORGE_QUICK_LABELS), never
-  # for a fork pull request. Unset either variable to fall back to hosted.
-  pool:
-    name: Select runner
-    if: >-
-      vars.FORGE_POOL_LABELS != ''
-      && contains(
-        format(',push:,merge_group:,workflow_dispatch:,pull_request:{0},', github.repository),
-        format(',{0}:{1},', github.event_name, github.event.pull_request.head.repo.full_name)
-      )
-    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-latest' }}
-    timeout-minutes: 2
-    permissions: {}
+  # Stage-1 typed CI planner (`GEN-043g`): computes every event/ref/signing/
+  # release decision once in `ci/ci_plan.py::CiPlan` and selects the Linux
+  # runner pool. Fork pull requests, an unset FORGE_POOL_LABELS variable, or
+  # any selector error fall back to ubuntu-latest.
+  # ci-plan: ci/ci_plan.py::CiPlan
+  plan:
+    name: CI plan
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
+      plan: ${{ steps.plan.outputs.plan || '{}' }}
       runs-on: ${{ steps.select.outputs.runs-on || '"ubuntu-latest"' }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci
+            Cargo.toml
+
+      - name: Compute CI plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_SHORT: ${{ github.ref_name }}
+          GITHUB_REPOSITORY_NAME: ${{ github.repository }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
+        run: python3 ci/ci_plan.py plan --cargo-toml Cargo.toml --github-output "$GITHUB_OUTPUT"
+
       - name: Select pool or hosted
         id: select
+        if: steps.plan.outputs.use_pool == 'true'
         continue-on-error: true
-        uses: forge-ci/ci.yml/actions/pool-select@a36bc81ad6ada5fb17398e3e7ba38435cc67a951
+        uses: forge-ci/ci.yml/actions/pool-select@80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ubuntu-latest
@@ -67,12 +77,15 @@ jobs:
 
   clippy:
     name: clippy
-    needs: pool
-    # A skipped or failed selector means hosted.
-    if: ${{ !cancelled() }}
-    runs-on: ${{ fromJSON(needs.pool.outputs.runs-on || '"ubuntu-latest"') }}
+    needs: plan
+    runs-on: ${{ fromJSON(needs.plan.outputs.runs-on || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.7"
+          enable-cache: "false"
 
       - name: Install dependencies
         run: |
@@ -101,6 +114,11 @@ jobs:
       - name: soldr lint --check
         run: soldr lint --check
 
+      - name: CI plan & env-flag tests
+        run: |
+          uv run --no-project --with pytest pytest ci/test_ci_plan.py
+          python3 scripts/env_flag_boundary.py
+
       # Parakeet's GPU paths (the CPU fallback from #4) are only compiled with
       # these features. load-dynamic needs no ONNX Runtime at build time.
       - name: clippy (parakeet-load-dynamic,parakeet-cuda)
@@ -108,10 +126,8 @@ jobs:
 
   test:
     name: test
-    needs: pool
-    # A skipped or failed selector means hosted.
-    if: ${{ !cancelled() }}
-    runs-on: ${{ fromJSON(needs.pool.outputs.runs-on || '"ubuntu-latest"') }}
+    needs: plan
+    runs-on: ${{ fromJSON(needs.plan.outputs.runs-on || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -137,6 +153,7 @@ jobs:
   kernal-api:
     name: kernal-api (${{ matrix.os }})
     timeout-minutes: 60
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -179,6 +196,8 @@ jobs:
       - name: Windows login item tests
         if: runner.os == 'Windows'
         run: soldr cargo test --features kernal-api --lib windows_autostart -- --quiet
+      - name: Mark leg passed
+        run: echo "leg passed"
 
   # crates/voxtype-app (M6, egui): clippy, tests and a build on all three
   # OSes. The crate is a workspace member outside the root's default
@@ -186,6 +205,7 @@ jobs:
   desktop-app:
     name: desktop-app (${{ matrix.os }})
     timeout-minutes: 60
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -249,6 +269,8 @@ jobs:
       # (it isn't ./target/debug on the Windows runners).
       - name: run --version
         run: soldr cargo run -p voxtype-app -- --version
+      - name: Mark leg passed
+        run: echo "leg passed"
 
   # Windows release build + per-user Inno Setup installer (M5b), uploaded as
   # an artifact on every run, after a silent install / --version /
@@ -269,16 +291,16 @@ jobs:
   # fails the job.
   windows-installer:
     name: windows-installer
+    needs: plan
     timeout-minutes: 90
     runs-on: windows-latest
     permissions:
       contents: read
       id-token: write
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     env:
       HAS_AZURE_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_SIGNING_PROFILE != '' }}
-      TRY_SIGNING: ${{ github.event_name == 'push' }}
+      TRY_SIGNING: ${{ fromJSON(needs.plan.outputs.plan).try_signing }}
+      APP_VERSION: ${{ fromJSON(needs.plan.outputs.plan).version }}
     steps:
       - uses: actions/checkout@v4
       - uses: forge-ci/setup-soldr@v0
@@ -290,20 +312,6 @@ jobs:
           "CARGO_HOME=D:\c" >> $env:GITHUB_ENV
           "SOLDR_RUSTC_WRAPPER=none" >> $env:GITHUB_ENV
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
-      - name: Version
-        id: version
-        shell: bash
-        run: |
-          # A tag build is named after the tag, as the macOS and Linux
-          # release builds are, so package-manifests finds
-          # voxtype-<tag version>-windows-x64-setup.exe on the release.
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
-            v="${GITHUB_REF_NAME#v}"
-          else
-            v=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
-          fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "Version: $v"
       - name: Build voxtype and voxtype-app (release)
         shell: bash
         run: |
@@ -386,7 +394,7 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
-          & $env:ISCC "/DAppVersion=${{ steps.version.outputs.version }}" "/DBinDir=$pwd\dist\bin" "/DOutputDir=$pwd\dist" packaging\windows\voxtype.iss
+          & $env:ISCC "/DAppVersion=$env:APP_VERSION" "/DBinDir=$pwd\dist\bin" "/DOutputDir=$pwd\dist" packaging\windows\voxtype.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Get-ChildItem dist\*.exe
       - name: Sign the installer
@@ -396,7 +404,7 @@ jobs:
           endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
-          files: ${{ github.workspace }}\dist\voxtype-${{ steps.version.outputs.version }}-windows-x64-setup.exe
+          files: ${{ github.workspace }}\dist\voxtype-${{ env.APP_VERSION }}-windows-x64-setup.exe
           file-digest: SHA256
           timestamp-digest: SHA256
       - name: Check signatures
@@ -404,7 +412,7 @@ jobs:
         env:
           SIGNED: ${{ steps.signing.outputs.sign }}
         run: |
-          $files = @("dist\bin\voxtype.exe", "dist\bin\voxtype-app.exe", "dist\voxtype-${{ steps.version.outputs.version }}-windows-x64-setup.exe")
+          $files = @("dist\bin\voxtype.exe", "dist\bin\voxtype-app.exe", "dist\voxtype-$env:APP_VERSION-windows-x64-setup.exe")
           $sigs = $files | ForEach-Object { Get-AuthenticodeSignature $_ }
           $sigs | ForEach-Object { Write-Host "$($_.Status)  $($_.Path)  $($_.SignerCertificate.Subject)" }
           $bad = $sigs | Where-Object Status -ne 'Valid'
@@ -413,7 +421,7 @@ jobs:
       - name: Install, run and uninstall silently
         shell: pwsh
         run: |
-          $setup = "dist\voxtype-${{ steps.version.outputs.version }}-windows-x64-setup.exe"
+          $setup = "dist\voxtype-$env:APP_VERSION-windows-x64-setup.exe"
           $dir = "$env:LOCALAPPDATA\Programs\Voxtype"
           $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=autostart' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "setup exited $($p.ExitCode)" }
@@ -440,8 +448,8 @@ jobs:
           Write-Host "install / run / uninstall OK"
       - uses: actions/upload-artifact@v4
         with:
-          name: voxtype-${{ steps.version.outputs.version }}-windows-x64-setup
-          path: dist/voxtype-${{ steps.version.outputs.version }}-windows-x64-setup.exe
+          name: voxtype-${{ env.APP_VERSION }}-windows-x64-setup
+          path: dist/voxtype-${{ env.APP_VERSION }}-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -458,21 +466,21 @@ jobs:
   # `contents: write`.
   windows-release:
     name: windows-release
-    needs: windows-installer
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, windows-installer]
+    if: ${{ fromJSON(needs.plan.outputs.plan).run_windows_release }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.windows-installer.outputs.version }}
+      VERSION: ${{ fromJSON(needs.plan.outputs.plan).version }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: voxtype-${{ needs.windows-installer.outputs.version }}-windows-x64-setup
+          name: voxtype-${{ fromJSON(needs.plan.outputs.plan).version }}-windows-x64-setup
           path: dist
       - name: Checksums
         run: |
@@ -503,71 +511,25 @@ jobs:
   # sometimes run out of capacity and cancel a job that never got a runner
   # ("The job was not acquired by Runner of type hosted even after multiple
   # attempts"). A kernal-api or desktop-app (macos-latest) job that ended
-  # `cancelled` with no runner assigned is reported as a warning instead of
-  # failing the gate.
-  # Windows stays strictly required, and a macOS job that did get a runner and
-  # then failed, timed out or was cancelled still fails the gate.
+  # `cancelled` with no runner assigned and zero steps run is reported as a
+  # warning instead of failing the gate.
+  # Windows and Linux stay strictly required, and `ci/ci_plan.py verify-gate`
+  # inspects every leg's steps (including the terminal `Mark leg passed` step)
+  # so a real macOS failure masked by `continue-on-error` still fails closed.
   ci-success:
     name: ci-success
-    needs: [fmt, clippy, test, kernal-api, desktop-app, windows-installer]
+    needs: [plan, fmt, clippy, test, kernal-api, desktop-app, windows-installer]
     if: always()
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       actions: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci
       - name: Verify all required jobs succeeded
         env:
           GH_TOKEN: ${{ github.token }}
-          FMT: ${{ needs.fmt.result }}
-          CLIPPY: ${{ needs.clippy.result }}
-          TEST: ${{ needs.test.result }}
-          KERNAL: ${{ needs.kernal-api.result }}
-          DESKTOP_APP: ${{ needs.desktop-app.result }}
-          WINDOWS_INSTALLER: ${{ needs.windows-installer.result }}
-        run: |
-          set -euo pipefail
-          echo "fmt:        $FMT"
-          echo "clippy:     $CLIPPY"
-          echo "test:       $TEST"
-          echo "kernal-api: $KERNAL"
-          echo "desktop-app: $DESKTOP_APP"
-          echo "windows-installer: $WINDOWS_INSTALLER"
-          fail=0
-          for r in "$FMT" "$CLIPPY" "$TEST" "$WINDOWS_INSTALLER"; do
-            [[ "$r" == success ]] || fail=1
-          done
-          jobs=""
-          # A matrix job's result aggregates its legs; inspect each leg of
-          # this run attempt through the API. Usage: check_legs NAME OS...
-          check_legs() {
-            local name=$1 os line conclusion runner
-            shift
-            if [[ -z "$jobs" ]]; then
-              jobs=$(gh api --paginate \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
-                --jq '.jobs[] | [.name, (.conclusion // "none"), (.runner_name // "")] | @tsv')
-            fi
-            for os in "$@"; do
-              line=$(printf '%s\n' "$jobs" | awk -F'\t' -v n="$name ($os)" '$1 == n' | tail -n 1)
-              conclusion=$(printf '%s' "$line" | cut -f2)
-              runner=$(printf '%s' "$line" | cut -f3)
-              echo "$name ($os): conclusion=${conclusion:-missing} runner=${runner:-<none>}"
-              [[ "$conclusion" == success ]] && continue
-              if [[ "$os" == macos-latest && "$conclusion" == cancelled && -z "$runner" ]]; then
-                echo "::warning::$name (macos-latest) was cancelled before any hosted runner picked it up (runner capacity); not blocking."
-                continue
-              fi
-              fail=1
-            done
-          }
-          if [[ "$KERNAL" != success ]]; then
-            check_legs kernal-api windows-latest macos-latest
-          fi
-          if [[ "$DESKTOP_APP" != success ]]; then
-            check_legs desktop-app ubuntu-latest windows-latest macos-latest
-          fi
-          if [[ "$fail" != 0 ]]; then
-            echo "::error::One or more required jobs failed"
-            exit 1
-          fi
-          echo "All required jobs succeeded."
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 ci/ci_plan.py verify-gate

@@ -150,7 +150,7 @@ pub fn get_voxtype_path() -> String {
 pub fn get_voxtype_service_path() -> String {
     // AppImage: use the .AppImage file path directly
     // The APPIMAGE env var is set automatically by the AppImage runtime
-    if let Ok(appimage_path) = std::env::var("APPIMAGE") {
+    if let Some(appimage_path) = crate::env::EnvKey::Appimage.get_string() {
         return appimage_path;
     }
 
@@ -198,11 +198,11 @@ pub fn detect_display_server() -> DisplayServer {
     #[cfg(not(target_os = "macos"))]
     {
         // Check for Wayland first
-        if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        if crate::env::EnvKey::WaylandDisplay.is_set() {
             return DisplayServer::Wayland;
         }
         // Check for X11
-        if std::env::var("DISPLAY").is_ok() {
+        if crate::env::EnvKey::Display.is_set() {
             return DisplayServer::X11;
         }
         DisplayServer::Unknown
@@ -471,11 +471,13 @@ pub fn print_output_chain_status(status: &OutputChainStatus) {
     // Display server
     let ds_info = match status.display_server {
         DisplayServer::Wayland => {
-            let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+            let display = crate::env::EnvKey::WaylandDisplay
+                .get_string()
+                .unwrap_or_default();
             format!("Wayland (WAYLAND_DISPLAY={})", display)
         }
         DisplayServer::X11 => {
-            let display = std::env::var("DISPLAY").unwrap_or_default();
+            let display = crate::env::EnvKey::Display.get_string().unwrap_or_default();
             format!("X11 (DISPLAY={})", display)
         }
         DisplayServer::MacOS => "macOS (Quartz)".to_string(),

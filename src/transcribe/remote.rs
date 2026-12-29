@@ -255,16 +255,22 @@ impl Transcriber for RemoteTranscriber {
         })?;
 
         // Parse JSON response
-        let json: serde_json::Value = response.into_json().map_err(|e| {
+        #[derive(serde::Deserialize)]
+        struct RemoteTranscriptionResponse {
+            text: Option<String>,
+        }
+        let raw_body = response
+            .into_string()
+            .map_err(|e| TranscribeError::RemoteError(format!("Failed to read response: {}", e)))?;
+        let parsed: RemoteTranscriptionResponse = serde_json::from_str(&raw_body).map_err(|e| {
             TranscribeError::RemoteError(format!("Failed to parse response: {}", e))
         })?;
 
         // Extract text from response
-        let text = json
-            .get("text")
-            .and_then(|v| v.as_str())
+        let text = parsed
+            .text
             .ok_or_else(|| {
-                TranscribeError::RemoteError(format!("Response missing 'text' field: {}", json))
+                TranscribeError::RemoteError(format!("Response missing 'text' field: {}", raw_body))
             })?
             .trim()
             .to_string();

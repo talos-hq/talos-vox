@@ -28,7 +28,8 @@ pub struct DuckedMediaStream {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::DuckedMediaStream;
-    use serde_json::Value;
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
     use tokio::process::Command;
     use tokio::task::JoinHandle;
     use tracing::{debug, warn};
@@ -275,6 +276,38 @@ mod imp {
         debug!("Restored {restored}/{total} ducked media stream(s)");
     }
 
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SinkIndex {
+        Num(u32),
+        Str(String),
+    }
+
+    impl SinkIndex {
+        fn as_u32(&self) -> Option<u32> {
+            match self {
+                Self::Num(n) => Some(*n),
+                Self::Str(s) => s.parse().ok(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct SinkChannelVolume {
+        value_percent: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct PactlSinkInput {
+        index: Option<SinkIndex>,
+        #[serde(default)]
+        mute: bool,
+        #[serde(default)]
+        corked: bool,
+        #[serde(default)]
+        volume: BTreeMap<String, SinkChannelVolume>,
+    }
+
     async fn list_active_sink_inputs() -> Result<Vec<DuckedMediaStream>, String> {
         let output = Command::new("pactl")
             .args(["-f", "json", "list", "sink-inputs"])
@@ -286,56 +319,31 @@ mod imp {
             return Err(format!("pactl exited with {}", output.status));
         }
 
-        let value: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-        Ok(parse_sink_inputs(&value))
+        parse_sink_inputs_json(&output.stdout)
     }
 
-    fn parse_sink_inputs(value: &Value) -> Vec<DuckedMediaStream> {
-        let Some(streams) = value.as_array() else {
-            return Vec::new();
-        };
+    fn parse_sink_inputs_json(bytes: &[u8]) -> Result<Vec<DuckedMediaStream>, String> {
+        let streams: Vec<PactlSinkInput> =
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        Ok(parse_sink_inputs(streams))
+    }
 
+    fn parse_sink_inputs(streams: Vec<PactlSinkInput>) -> Vec<DuckedMediaStream> {
         streams
-            .iter()
-            .filter(|stream| {
-                !stream.get("mute").and_then(Value::as_bool).unwrap_or(false)
-                    && !stream
-                        .get("corked")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-            })
+            .into_iter()
+            .filter(|stream| !stream.mute && !stream.corked)
             .filter_map(|stream| {
-                let index = value_as_u32(stream.get("index")?)?;
-                let volumes = stream_volumes(stream);
+                let index = stream.index.as_ref()?.as_u32()?;
+                let volumes: Vec<String> = stream
+                    .volume
+                    .into_values()
+                    .filter_map(|channel| channel.value_percent)
+                    .collect();
                 if volumes.is_empty() {
                     None
                 } else {
                     Some(DuckedMediaStream { index, volumes })
                 }
-            })
-            .collect()
-    }
-
-    fn value_as_u32(value: &Value) -> Option<u32> {
-        value
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .or_else(|| value.as_str()?.parse().ok())
-    }
-
-    fn stream_volumes(stream: &Value) -> Vec<String> {
-        let Some(volume) = stream.get("volume").and_then(Value::as_object) else {
-            return Vec::new();
-        };
-        let mut channels: Vec<_> = volume.iter().collect();
-        channels.sort_by(|a, b| a.0.cmp(b.0));
-        channels
-            .into_iter()
-            .filter_map(|(_, channel)| {
-                channel
-                    .get("value_percent")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
             })
             .collect()
     }
@@ -485,7 +493,7 @@ mod imp {
 
         #[test]
         fn parses_active_sink_inputs_with_channel_volumes() {
-            let value: Value = serde_json::json!([
+            let raw = br#"[
                 {
                     "index": 42,
                     "mute": false,
@@ -503,9 +511,9 @@ mod imp {
                         "mono": { "value_percent": "100%" }
                     }
                 }
-            ]);
+            ]"#;
 
-            let streams = parse_sink_inputs(&value);
+            let streams = parse_sink_inputs_json(raw).unwrap();
             assert_eq!(streams.len(), 1);
             assert_eq!(streams[0].index, 42);
             assert_eq!(streams[0].volumes, vec!["75%", "80%"]);

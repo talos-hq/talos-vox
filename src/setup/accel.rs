@@ -109,15 +109,25 @@ pub struct AccelReport {
     pub pid: Option<i32>,
 }
 
+/// Typed JSON wire projection of [`AccelReport`].
+#[derive(Debug, Clone, Serialize)]
+pub struct AccelReportJson<'a> {
+    pub state: &'static str,
+    pub backend: Option<&'static str>,
+    pub evidence: &'a [String],
+    pub variant: Option<Variant>,
+    pub pid: Option<i32>,
+}
+
 impl AccelReport {
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "state": self.state.tag(),
-            "backend": self.backend,
-            "evidence": self.evidence,
-            "variant": self.variant.and_then(|v| serde_json::to_value(v).ok()),
-            "pid": self.pid,
-        })
+    pub fn to_json(&self) -> AccelReportJson<'_> {
+        AccelReportJson {
+            state: self.state.tag(),
+            backend: self.backend,
+            evidence: &self.evidence,
+            variant: self.variant,
+            pid: self.pid,
+        }
     }
 }
 
@@ -993,7 +1003,7 @@ PID    \tPROCESS NAME   \tGPU(s)\tVRAM USED\tSDMA USED\tCU OCCUPANCY\t
             variant: Some(Variant::OnnxMigraphx),
             pid: Some(1),
         };
-        let json = report.to_json();
+        let json = serde_json::to_value(report.to_json()).unwrap();
         assert_eq!(json["state"], serde_json::json!("gpu"));
         assert_eq!(json["backend"], serde_json::json!("migraphx"));
         assert_eq!(json["variant"], serde_json::json!("onnx-migraphx"));

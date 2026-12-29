@@ -141,7 +141,7 @@ pub(crate) fn main() -> ExitCode {
         "launching Quickshell OSD"
     );
 
-    let env_style = env::var("VOXTYPE_OSD_STYLE").ok();
+    let env_style = voxtype::env::EnvKey::VoxtypeOsdStyle.get_string();
     let style_override = cli_style.as_deref().or(env_style.as_deref());
     let config = match config::load_config(config_path.as_deref()) {
         Ok(c) => c,
@@ -293,7 +293,7 @@ fn run_theme_follow(cli_style: Option<String>, config_path: Option<PathBuf>) -> 
     // not HUP us. Lifetime comes solely from the stdin pipe.
     unsafe { libc::setsid() };
 
-    let env_style = env::var("VOXTYPE_OSD_STYLE").ok();
+    let env_style = voxtype::env::EnvKey::VoxtypeOsdStyle.get_string();
     let style_override = cli_style.or(env_style);
     let config = match config::load_config(config_path.as_deref()) {
         Ok(c) => c,
@@ -395,7 +395,9 @@ fn parse_args(
 ) {
     let mut qml: Option<PathBuf> = None;
     let mut style: Option<String> = None;
-    let mut config: Option<PathBuf> = env::var("VOXTYPE_CONFIG").ok().map(PathBuf::from);
+    let mut config: Option<PathBuf> = voxtype::env::EnvKey::VoxtypeConfig
+        .get_string()
+        .map(PathBuf::from);
     let mut daemonize = true;
     let mut rest: Vec<String> = Vec::with_capacity(args.len());
     let mut i = 0;
@@ -473,7 +475,7 @@ fn resolve_shell_dir(cli: Option<PathBuf>) -> Option<PathBuf> {
             return Some(dir);
         }
     }
-    if let Ok(env_path) = env::var("VOXTYPE_OSD_QML_PATH") {
+    if let Some(env_path) = voxtype::env::EnvKey::VoxtypeOsdQmlPath.get_string() {
         if let Some(dir) = dir_with_shell(Path::new(&env_path)) {
             return Some(dir);
         }
@@ -495,7 +497,7 @@ fn resolve_shell_dir(cli: Option<PathBuf>) -> Option<PathBuf> {
 
 fn candidate_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+    if let Some(xdg) = voxtype::env::EnvKey::XdgDataHome.get_string() {
         if !xdg.is_empty() {
             dirs.push(PathBuf::from(xdg));
         }

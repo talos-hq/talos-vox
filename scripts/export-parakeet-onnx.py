@@ -15,7 +15,6 @@ GPU export is attempted first. If VRAM is insufficient (GTX 1660 = 6GB, tight fo
 
 import argparse
 import json
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -23,7 +22,6 @@ from pathlib import Path
 import onnx
 import torch
 from onnx.external_data_helper import convert_model_to_external_data
-
 
 MODELS = {
     "ja": {
@@ -223,9 +221,7 @@ def export_model(model_key: str, output_base: Path, device: str):
     else:
         map_location = torch.device("cpu")
 
-    model = nemo_asr.models.ASRModel.from_pretrained(
-        info["hf_id"], map_location=map_location
-    )
+    model = nemo_asr.models.ASRModel.from_pretrained(info["hf_id"], map_location=map_location)
 
     if device == "cuda":
         model = model.cuda()
@@ -244,7 +240,7 @@ def export_model(model_key: str, output_base: Path, device: str):
         export_ctc_model(model, output_dir)
 
     # Print results
-    print(f"\n  Export complete. Files:")
+    print("\n  Export complete. Files:")
     for f in sorted(output_dir.iterdir()):
         size_mb = f.stat().st_size / (1024 * 1024)
         print(f"    {f.name:40s} {size_mb:8.1f} MB")
@@ -292,10 +288,8 @@ def main():
                 export_model(model_key, args.output, device="cuda")
                 continue
             except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-                if "out of memory" in str(e).lower() or isinstance(
-                    e, torch.cuda.OutOfMemoryError
-                ):
-                    print(f"\n  GPU OOM, falling back to CPU export...")
+                if "out of memory" in str(e).lower() or isinstance(e, torch.cuda.OutOfMemoryError):
+                    print("\n  GPU OOM, falling back to CPU export...")
                     torch.cuda.empty_cache()
                     device = "cpu"
                 else:
@@ -309,9 +303,7 @@ def main():
         info = MODELS[model_key]
         model_dir = args.output / info["output_dir"]
         if model_dir.exists():
-            total_mb = sum(
-                f.stat().st_size for f in model_dir.iterdir()
-            ) / (1024 * 1024)
+            total_mb = sum(f.stat().st_size for f in model_dir.iterdir()) / (1024 * 1024)
             print(f"  {info['output_dir']}: {total_mb:.0f} MB total")
 
 

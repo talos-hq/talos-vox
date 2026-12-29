@@ -84,8 +84,9 @@ const IDLE_TIMEOUT_SECS: f32 = 0.15;
 /// immediate rather than waiting out IDLE_TIMEOUT_SECS, and so the behaviour
 /// matches the Quickshell frontend exactly.
 fn osd_suppressed() -> bool {
-    let base = std::env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let base = voxtype::env::EnvKey::XdgRuntimeDir
+        .get_string()
+        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }));
     std::path::Path::new(&base)
         .join("voxtype/osd_suppressed")
         .exists()
@@ -172,8 +173,8 @@ fn main() -> anyhow::Result<()> {
     // shared-memory buffers cost nothing here. Respect an explicit
     // GDK_DISABLE from the user (they may be working around something else,
     // or testing the dmabuf path deliberately).
-    if std::env::var_os("GDK_DISABLE").is_none() {
-        std::env::set_var("GDK_DISABLE", "dmabuf");
+    if !voxtype::env::EnvKey::GdkDisable.is_set() {
+        voxtype::env::EnvKey::GdkDisable.set_var("dmabuf");
     }
 
     // GDK_DISABLE=dmabuf does not stop GDK binding zwp_linux_dmabuf_v1 and
@@ -188,11 +189,11 @@ fn main() -> anyhow::Result<()> {
     );
     let skip_dmabuf = gtk_env::gtk_lacks_dmabuf_feedback_fix(major, minor, micro);
     if skip_dmabuf {
-        let existing = std::env::var("GDK_WAYLAND_DISABLE").ok();
-        std::env::set_var(
-            "GDK_WAYLAND_DISABLE",
-            gtk_env::wayland_disable_with(existing.as_deref(), gtk_env::LINUX_DMABUF_INTERFACE),
-        );
+        let existing = voxtype::env::EnvKey::GdkWaylandDisable.get_string();
+        voxtype::env::EnvKey::GdkWaylandDisable.set_var(gtk_env::wayland_disable_with(
+            existing.as_deref(),
+            gtk_env::LINUX_DMABUF_INTERFACE,
+        ));
     }
 
     tracing_subscriber::fmt()

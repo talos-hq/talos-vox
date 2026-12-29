@@ -791,10 +791,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify all required jobs succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          set -e
-          build='${{ needs.build.result }}'
-          release='${{ needs.release.result }}'
+          set -euo pipefail
+          build=$(jq -r '.build.result // "missing"' <<<"$NEEDS_JSON")
+          release=$(jq -r '.release.result // "missing"' <<<"$NEEDS_JSON")
           echo "build:   $build"
           echo "release: $release"
           if [[ "$build" != success || "$release" != success ]]; then

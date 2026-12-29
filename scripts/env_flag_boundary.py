@@ -33,7 +33,15 @@ PYTHON_OFF_SPELLINGS = frozenset({"0", "false", "no", "off"})
 PYTHON_OK_RE = re.compile(r"#\s*env-flag-ok:\s*(\S.*)$")
 
 ON_PAIRS = ('"1"|"true"', '"true"|"1"', '"true"|"yes"', '"yes"|"on"', '"true"|"on"', '"on"|"yes"')
-OFF_PAIRS = ('""|"0"', '"0"|"false"', '"false"|"0"', '"false"|"no"', '"no"|"off"', '"off"|"0"', '"off"|"no"')
+OFF_PAIRS = (
+    '""|"0"',
+    '"0"|"false"',
+    '"false"|"0"',
+    '"false"|"no"',
+    '"no"|"off"',
+    '"off"|"0"',
+    '"off"|"no"',
+)
 
 
 def strip_line_comments(source: str) -> str:
@@ -112,7 +120,9 @@ def _inspect_python_node(node: ast.AST) -> list[PythonFlagFinding]:
                 (_is_env_read_expr(left) and _is_bool_literal_str(right))
                 or (_is_env_read_expr(right) and _is_bool_literal_str(left))
             ):
-                hits.append(PythonFlagFinding(node.lineno, "direct env == 'true'/'false' comparison"))
+                hits.append(
+                    PythonFlagFinding(node.lineno, "direct env == 'true'/'false' comparison")
+                )
             left = right
         return hits
     return []
@@ -158,7 +168,9 @@ def _ls_files(root: Path) -> list[str]:
         check=True,
         capture_output=True,
     )
-    return sorted({raw.decode("utf-8", errors="replace") for raw in result.stdout.split(b"\0") if raw})
+    return sorted(
+        {raw.decode("utf-8", errors="replace") for raw in result.stdout.split(b"\0") if raw}
+    )
 
 
 def scan_rust(root: Path = ROOT) -> list[RustBoundaryViolation]:
@@ -191,7 +203,9 @@ def scan_python(root: Path = ROOT) -> dict[str, list[PythonFlagFinding]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--report-python", action="store_true", help="print Python env-flag findings and exit 0")
+    parser.add_argument(
+        "--report-python", action="store_true", help="print Python env-flag findings and exit 0"
+    )
     args = parser.parse_args(argv)
 
     py_found = scan_python(ROOT)
