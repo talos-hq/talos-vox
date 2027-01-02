@@ -29,6 +29,11 @@ REQUIRED_BASE_JOBS: tuple[str, ...] = (
     "plan",
     "fmt",
     "clippy",
+)
+
+# Base jobs that build or test the product (GEN-047). Like the matrix jobs
+# below, they run only when `builds_product` holds.
+PRODUCT_BASE_JOBS: tuple[str, ...] = (
     "test",
     "windows-installer",
 )
@@ -36,6 +41,7 @@ REQUIRED_BASE_JOBS: tuple[str, ...] = (
 LEG_PASSED_STEP = "Mark leg passed"
 MACOS_HOSTED_OS = "macos-latest"
 TRUSTED_NON_PR_EVENTS: frozenset[str] = frozenset({"push", "merge_group", "workflow_dispatch"})
+PRODUCT_BUILD_EVENTS: frozenset[str] = frozenset({"schedule", "workflow_dispatch"})
 
 
 class JobConclusion(Enum):
@@ -200,6 +206,11 @@ def is_trusted_event(event_name: str, repository: str, pr_head_repo: str) -> boo
     return False
 
 
+def builds_product(event_name: str, ref: str) -> bool:
+    """Whether this run builds the product. Mirrors the job `if:` guards in `ci.yml`."""
+    return event_name in PRODUCT_BUILD_EVENTS or ref.startswith("refs/tags/")
+
+
 def compute_ci_plan(inp: CiPlanInput) -> ComputedPlan:
     """Compute the deterministic Stage-1 CI plan from workflow context."""
     is_push = inp.event_name == "push"
@@ -346,19 +357,38 @@ def evaluate_gate(
     needs_results: Mapping[str, JobConclusion],
     api_jobs: Sequence[ApiJob],
     *,
+    product_builds: bool,
     required_base_jobs: Sequence[str] = REQUIRED_BASE_JOBS,
+    product_base_jobs: Sequence[str] = PRODUCT_BASE_JOBS,
     matrix_expectations: Sequence[MatrixExpectation] = MATRIX_EXPECTATIONS,
     required_marker_step: str = LEG_PASSED_STEP,
 ) -> GateDecision:
-    """Evaluate the full `ci-success` gate across base jobs and every matrix leg."""
+    """Evaluate the full `ci-success` gate across base jobs and every matrix leg.
+
+    Without `product_builds`, every build job must be skipped: any other result
+    means its guard and this gate disagree.
+    """
     failures: list[str] = []
     warnings: list[str] = []
     verdicts: list[LegVerdict] = []
 
-    for job_id in required_base_jobs:
+    required = [*required_base_jobs, *(product_base_jobs if product_builds else ())]
+    for job_id in required:
         result = needs_results.get(job_id, JobConclusion.MISSING)
         if result is not JobConclusion.SUCCESS:
             failures.append(f"{job_id}: result={format_conclusion(result)}")
+
+    if not product_builds:
+        for job_id in (*product_base_jobs, *(e.job_name for e in matrix_expectations)):
+            result = needs_results.get(job_id, JobConclusion.MISSING)
+            if result is not JobConclusion.SKIPPED:
+                failures.append(f"{job_id}: result={format_conclusion(result)}, expected skipped")
+        return GateDecision(
+            passed=len(failures) == 0,
+            failures=tuple(failures),
+            warnings=(),
+            leg_verdicts=(),
+        )
 
     # Keep the latest job record per display name if GitHub lists retries.
     by_name: dict[str, ApiJob] = {}
@@ -582,7 +612,12 @@ def _cmd_verify_gate(args: VerifyGateCliArgs) -> int:
     for job_id, conclusion in sorted(needs_results.items()):
         print(f"{job_id}: {format_conclusion(conclusion)}")
 
-    if args.jobs_json is not None:
+    product_builds = builds_product(
+        os.environ["GITHUB_EVENT_NAME"], os.environ.get("GITHUB_REF", "")
+    )
+    if not product_builds:
+        api_jobs: tuple[ApiJob, ...] = ()
+    elif args.jobs_json is not None:
         api_jobs = parse_api_jobs_payload(args.jobs_json.read_text(encoding="utf-8"))
     else:
         repo = os.environ["GITHUB_REPOSITORY"]
@@ -590,7 +625,7 @@ def _cmd_verify_gate(args: VerifyGateCliArgs) -> int:
         run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
         api_jobs = fetch_attempt_jobs(repo, run_id, run_attempt)
 
-    decision = evaluate_gate(needs_results, api_jobs)
+    decision = evaluate_gate(needs_results, api_jobs, product_builds=product_builds)
     for verdict in decision.leg_verdicts:
         print(verdict.detail)
     for warning in decision.warnings:

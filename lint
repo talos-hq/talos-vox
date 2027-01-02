@@ -28,6 +28,12 @@ if (( FIX_MODE == 0 )) && [[ " ${SOLDR_ARGS[*]:-} " != *" --check "* ]]; then
     SOLDR_ARGS+=(--check)
 fi
 
+# The same arguments as the CI lint job: one combined Clippy and Dylint pass
+# for each of Linux, Windows and macOS.
+SOLDR_ARGS+=(--cross-dylint --features voxtype/kernal-api)
+# whisper-rs-sys skips its C++ build, which a lint never uses.
+export DOCS_RS=1
+
 cd "${REPO_ROOT}"
 
 USE_FP=0

@@ -147,6 +147,7 @@ pub fn probe_for(session: &Session) -> Option<Box<dyn FocusProbe>> {
 }
 
 impl Session {
+    #[cfg(unix)]
     /// Desktops known not to implement `wlr-foreign-toplevel-management`.
     /// Skipping them saves a compositor round trip per recording and keeps
     /// `voxtype context` reporting no probe there. Any other Wayland

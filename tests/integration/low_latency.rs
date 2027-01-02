@@ -1,6 +1,7 @@
 //! Latency-under-load safeguards: bounded Tokio workers, Parakeet threads &
 //! startup warmup, cached ModifierGuard rescan policy, and paste pre-delay.
 
+#[cfg(target_os = "linux")]
 use std::time::{Duration, UNIX_EPOCH};
 use voxtype::config::Config;
 use voxtype::output::paste::effective_pre_paste_delay_ms;

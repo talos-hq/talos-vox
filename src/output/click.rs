@@ -457,68 +457,6 @@ fn click_windows_blocking() -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_order_prefers_ydotool_before_dotool_on_wayland() {
-        assert_eq!(
-            resolve_linux_click_order(None, DisplaySession::Wayland),
-            vec![ClickBackend::Ydotool, ClickBackend::Dotool]
-        );
-    }
-
-    #[test]
-    fn default_order_adds_xdotool_only_on_x11() {
-        assert_eq!(
-            resolve_linux_click_order(None, DisplaySession::X11),
-            vec![
-                ClickBackend::Ydotool,
-                ClickBackend::Dotool,
-                ClickBackend::Xdotool
-            ]
-        );
-    }
-
-    #[test]
-    fn honors_dotool_ahead_of_ydotool_in_driver_order() {
-        assert_eq!(
-            resolve_linux_click_order(
-                Some(&[
-                    OutputDriver::Wtype,
-                    OutputDriver::Dotool,
-                    OutputDriver::Ydotool
-                ]),
-                DisplaySession::Wayland
-            ),
-            vec![ClickBackend::Dotool, ClickBackend::Ydotool]
-        );
-        assert_eq!(
-            resolve_linux_click_order(
-                Some(&[OutputDriver::Dotool, OutputDriver::Clipboard]),
-                DisplaySession::X11
-            ),
-            vec![
-                ClickBackend::Dotool,
-                ClickBackend::Ydotool,
-                ClickBackend::Xdotool
-            ]
-        );
-    }
-
-    #[test]
-    fn keeps_ydotool_first_when_ydotool_precedes_dotool() {
-        assert_eq!(
-            resolve_linux_click_order(
-                Some(&[OutputDriver::Ydotool, OutputDriver::Dotool]),
-                DisplaySession::Wayland
-            ),
-            vec![ClickBackend::Ydotool, ClickBackend::Dotool]
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Activate-under-pointer (no click, caret untouched)
 // ---------------------------------------------------------------------------
@@ -661,6 +599,7 @@ pub fn kwin_script_nodes(introspection_xml: &str) -> Vec<String> {
 }
 
 /// Most placeholder loads to spend getting past ids KWin is reusing.
+#[cfg(target_os = "linux")]
 const MAX_KWIN_FILLERS: usize = 16;
 
 /// Load the script at `path` into KWin and run it, returning what to unload
@@ -1750,4 +1689,66 @@ fn recall_windows_blocking(handle: &WindowHandle) -> Result<RecallOutcome, Strin
         }
     }
     Ok(RecallOutcome::Activated("win32"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_order_prefers_ydotool_before_dotool_on_wayland() {
+        assert_eq!(
+            resolve_linux_click_order(None, DisplaySession::Wayland),
+            vec![ClickBackend::Ydotool, ClickBackend::Dotool]
+        );
+    }
+
+    #[test]
+    fn default_order_adds_xdotool_only_on_x11() {
+        assert_eq!(
+            resolve_linux_click_order(None, DisplaySession::X11),
+            vec![
+                ClickBackend::Ydotool,
+                ClickBackend::Dotool,
+                ClickBackend::Xdotool
+            ]
+        );
+    }
+
+    #[test]
+    fn honors_dotool_ahead_of_ydotool_in_driver_order() {
+        assert_eq!(
+            resolve_linux_click_order(
+                Some(&[
+                    OutputDriver::Wtype,
+                    OutputDriver::Dotool,
+                    OutputDriver::Ydotool
+                ]),
+                DisplaySession::Wayland
+            ),
+            vec![ClickBackend::Dotool, ClickBackend::Ydotool]
+        );
+        assert_eq!(
+            resolve_linux_click_order(
+                Some(&[OutputDriver::Dotool, OutputDriver::Clipboard]),
+                DisplaySession::X11
+            ),
+            vec![
+                ClickBackend::Dotool,
+                ClickBackend::Ydotool,
+                ClickBackend::Xdotool
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_ydotool_first_when_ydotool_precedes_dotool() {
+        assert_eq!(
+            resolve_linux_click_order(
+                Some(&[OutputDriver::Ydotool, OutputDriver::Dotool]),
+                DisplaySession::Wayland
+            ),
+            vec![ClickBackend::Ydotool, ClickBackend::Dotool]
+        );
+    }
 }

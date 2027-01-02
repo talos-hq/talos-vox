@@ -1,0 +1,4 @@
+[target.'cfg(all())']
+# Dylint loads a copy of the library named after its toolchain. This linker
+# wrapper makes that copy.
+rustflags = ["-C", "linker=dylint-link"]
