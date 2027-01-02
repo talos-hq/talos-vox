@@ -250,7 +250,7 @@ impl Transcriber for ParakeetTranscriber {
                 if !trimmed.is_empty() {
                     sentences.push(trimmed);
                 }
-                current = String::new();
+                current.clear();
             }
         }
         if !current.trim().is_empty() {
