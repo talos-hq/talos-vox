@@ -47,7 +47,7 @@ pub enum RecipeError {
     #[error("parse {path}: {source}")]
     Parse {
         path: PathBuf,
-        source: toml_edit::TomlError,
+        source: Box<toml_edit::TomlError>,
     },
 
     #[error("{0} has no [osd] table, so there is nothing to apply")]
@@ -175,7 +175,7 @@ pub fn apply_recipe(
     })?;
     let doc: DocumentMut = text.parse().map_err(|source| RecipeError::Parse {
         path: recipe.to_path_buf(),
-        source,
+        source: Box::new(source),
     })?;
     let osd = doc
         .get("osd")

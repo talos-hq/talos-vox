@@ -3,9 +3,22 @@ members = ["xtask", "crates/voxtype-app"]
 # The desktop app is opt-in: `cargo build` at the root builds the daemon only.
 # Build it with `soldr cargo build -p voxtype-app`.
 default-members = ["."]
+exclude = ["dylints"]
 
+[workspace.metadata.soldr]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
+
+[workspace.metadata.dylint]
+libraries = [{ path = "dylints/*" }]
+
+# Clippy and the Dylint libraries run in one compiler per target: both use the
+# nightly in rust-toolchain.toml.
 [workspace.metadata.soldr.lint]
-steps = ["fmt", "clippy", "python"]
+steps = ["fmt", "clippy", "dylint", "python"]
 extra = [
     [
         "uv",

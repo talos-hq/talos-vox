@@ -13,11 +13,15 @@ on:
   # dev merges through a merge queue; the queue waits for `ci-success` on the
   # merge_group run before it lands a group.
   merge_group:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
 
-# Three parallel jobs (fmt, clippy, test) instead of a single sequential `check`.
-# Each runs on its own runner so a 4 min clippy run doesn't block a 30 s fmt
-# check, and PR failures attribute to the specific gate that broke. The dev
-# ruleset requires only the `ci-success` aggregator at the bottom.
+# Pull requests, the merge queue and branch pushes run `fmt` and `clippy`. The
+# combined Clippy and Dylint pass compiles the code for Linux, Windows and
+# macOS from one Linux job. Jobs that build or test the product run nightly, on
+# demand and for a release tag (GEN-047). The dev ruleset requires only the
+# `ci-success` aggregator at the bottom.
 
 jobs:
   # Stage-1 typed CI planner (`GEN-043g`): computes every event/ref/signing/
@@ -91,9 +95,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libclang-dev cmake \
-            libgtk-3-dev libglib2.0-dev libx11-dev libxi-dev libxtst-dev
+            libgtk-3-dev libglib2.0-dev libx11-dev libxi-dev libxtst-dev \
+            libayatana-appindicator3-dev
 
       - uses: forge-ci/setup-soldr@v0
+        with:
+          dylint: "true"
+          dylint-targets: x86_64-pc-windows-msvc,aarch64-apple-darwin
 
       # Make sure the toolchain soldr runs has a working cargo-clippy. See
       # the same step in desktop-app below. Workaround for
@@ -111,8 +119,14 @@ jobs:
           soldr rustup toolchain install "$tc" --profile minimal --component clippy --component rustfmt
           ok
 
-      - name: soldr lint --check
-        run: soldr lint --check
+      # Clippy and the Dylint libraries in dylints/ run in one compiler for
+      # each of Linux, Windows and macOS, all from this Linux job. The library
+      # builds on Windows and macOS only with kernal-api.
+      - name: soldr lint
+        env:
+          # whisper-rs-sys skips its C++ build, which a lint never uses.
+          DOCS_RS: "1"
+        run: soldr lint --check --cross-dylint --features voxtype/kernal-api
 
       - name: CI plan & env-flag tests
         run: |
@@ -124,9 +138,14 @@ jobs:
       - name: clippy (parakeet-load-dynamic,parakeet-cuda)
         run: soldr cargo clippy --all-targets --no-deps --features parakeet-load-dynamic,parakeet-cuda -- -D warnings
 
+      # The combined pass covers voxtype-app without its optional GTK tray.
+      - name: clippy (linux-tray)
+        run: soldr cargo clippy -p voxtype-app --features linux-tray --all-targets --no-deps -- -D warnings
+
   test:
     name: test
     needs: plan
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
     runs-on: ${{ fromJSON(needs.plan.outputs.runs-on || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
@@ -138,6 +157,8 @@ jobs:
             libgtk-3-dev libglib2.0-dev libx11-dev libxi-dev libxtst-dev
 
       - uses: forge-ci/setup-soldr@v0
+        with:
+          dylint: "true"
 
       - name: cargo test
         run: soldr cargo test -- --quiet
@@ -147,11 +168,16 @@ jobs:
       - name: feature tests (mcp)
         run: soldr cargo test --features mcp --lib --test mcp_stdio mcp -- --quiet
 
-  # Windows/macOS build gate: the library compiles on both through kernal-api
-  # (audio capture, control signals, local IPC, desktop input). Required by
-  # ci-success, so a change that breaks a non-Linux build cannot merge.
+      - name: Dylint library tests
+        working-directory: dylints/ban_raw_env_flag
+        run: soldr cargo test --locked
+
+  # Native Windows/macOS checks of the kernal-api layer (audio capture, control
+  # signals, local IPC, desktop input). Pull requests get the compile check
+  # from the lint job instead.
   kernal-api:
     name: kernal-api (${{ matrix.os }})
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
@@ -176,6 +202,7 @@ jobs:
           # input filenames ... values(cohere,"). Run this job without the
           # rustc wrapper (soldr still pins the toolchain); cargo's own
           # argfile fallback handles the long line.
+          # soldr-lint-ci: allow managed-build-defaults -- the wrapper breaks the long Windows rustc command line
           "SOLDR_RUSTC_WRAPPER=none" >> $env:GITHUB_ENV
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
       - name: check with kernal-api audio
@@ -204,6 +231,7 @@ jobs:
   # members, so the root jobs above never build it.
   desktop-app:
     name: desktop-app (${{ matrix.os }})
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 60
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
@@ -230,6 +258,7 @@ jobs:
         run: |
           git config --global core.longpaths true
           "CARGO_HOME=D:\c" >> $env:GITHUB_ENV
+          # soldr-lint-ci: allow managed-build-defaults -- the wrapper breaks the long Windows rustc command line
           "SOLDR_RUSTC_WRAPPER=none" >> $env:GITHUB_ENV
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
       # On macOS setup-soldr forces a managed rustup with its own RUSTUP_HOME,
@@ -253,11 +282,6 @@ jobs:
           soldr rustup toolchain uninstall "$tc"
           soldr rustup toolchain install "$tc" --profile minimal --component clippy --component rustfmt
           ok
-      - name: clippy
-        run: soldr cargo clippy -p voxtype-app --all-targets --no-deps -- -D warnings
-      - name: clippy (linux-tray)
-        if: runner.os == 'Linux'
-        run: soldr cargo clippy -p voxtype-app --features linux-tray --all-targets --no-deps -- -D warnings
       - name: test
         run: soldr cargo test -p voxtype-app -- --quiet
       - name: test (linux-tray)
@@ -292,6 +316,7 @@ jobs:
   windows-installer:
     name: windows-installer
     needs: plan
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 90
     runs-on: windows-latest
     permissions:
@@ -310,6 +335,7 @@ jobs:
         run: |
           git config --global core.longpaths true
           "CARGO_HOME=D:\c" >> $env:GITHUB_ENV
+          # soldr-lint-ci: allow managed-build-defaults -- the wrapper breaks the long Windows rustc command line
           "SOLDR_RUSTC_WRAPPER=none" >> $env:GITHUB_ENV
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> $env:GITHUB_ENV
       - name: Build voxtype and voxtype-app (release)
@@ -506,6 +532,9 @@ jobs:
   # Aggregator job: the dev ruleset requires only `ci-success` (through the
   # merge queue). Adding/removing parallel checks above just updates the
   # `needs:` list; the ruleset never needs to be touched.
+  #
+  # Build and test jobs are skipped on pull requests, in the queue and on
+  # branch pushes, and `verify-gate` accepts that only for those events.
   #
   # Every job must succeed, with one exception: GitHub's hosted macOS runners
   # sometimes run out of capacity and cancel a job that never got a runner

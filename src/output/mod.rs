@@ -617,6 +617,7 @@ pub async fn output_with_fallback_with_clicker(
     // firing compositor or application keybindings. Disabled and timed-out
     // cases both leave the chain runnable; only the latter skips keystroke-
     // synthesizing methods.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut skip_keystroke_methods = false;
     // The evdev-based modifier_guard is Linux-only. macOS uses its own
     // wait_for_modifiers_release in osascript.rs and gets called separately

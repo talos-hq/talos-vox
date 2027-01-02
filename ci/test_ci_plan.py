@@ -141,7 +141,7 @@ def test_pool_trust_policy(event_name: str, pr_head_repo: str, expected_pool: bo
 
 
 def test_gate_passes_when_all_jobs_and_matrix_legs_succeed() -> None:
-    decision = ci_plan.evaluate_gate(_all_green_needs(), _all_green_api_jobs())
+    decision = ci_plan.evaluate_gate(_all_green_needs(), _all_green_api_jobs(), product_builds=True)
     assert decision.passed is True
     assert decision.failures == ()
     assert decision.warnings == ()
@@ -157,7 +157,7 @@ def test_gate_allows_hosted_macos_capacity_cancellation_with_warning() -> None:
         runner_name="",
         steps=(),
     )
-    decision = ci_plan.evaluate_gate(needs, jobs)
+    decision = ci_plan.evaluate_gate(needs, jobs, product_builds=True)
     assert decision.passed is True
     assert decision.failures == ()
     assert len(decision.warnings) == 1
@@ -174,7 +174,7 @@ def test_gate_fails_when_macos_was_cancelled_after_runner_assignment() -> None:
         runner_name="GitHub Actions 1000051337",
         steps=(_step("Run actions/checkout@v4", ci_plan.JobConclusion.SUCCESS),),
     )
-    decision = ci_plan.evaluate_gate(needs, jobs)
+    decision = ci_plan.evaluate_gate(needs, jobs, product_builds=True)
     assert decision.passed is False
     assert any("kernal-api (macos-latest)" in msg for msg in decision.failures)
 
@@ -194,7 +194,7 @@ def test_gate_catches_real_macos_failure_masked_by_continue_on_error() -> None:
             _step(ci_plan.LEG_PASSED_STEP, ci_plan.JobConclusion.SKIPPED),
         ),
     )
-    decision = ci_plan.evaluate_gate(_all_green_needs(), jobs)
+    decision = ci_plan.evaluate_gate(_all_green_needs(), jobs, product_builds=True)
     assert decision.passed is False
     assert any("kernal-api (macos-latest)" in msg for msg in decision.failures)
 
@@ -212,7 +212,7 @@ def test_gate_catches_macos_masked_failure_even_when_only_marker_step_skipped() 
             _step(ci_plan.LEG_PASSED_STEP, ci_plan.JobConclusion.SKIPPED),
         ),
     )
-    decision = ci_plan.evaluate_gate(_all_green_needs(), jobs)
+    decision = ci_plan.evaluate_gate(_all_green_needs(), jobs, product_builds=True)
     assert decision.passed is False
     assert any("desktop-app (macos-latest)" in msg for msg in decision.failures)
 
@@ -237,15 +237,58 @@ def test_gate_never_exempts_non_macos_capacity_cancellation(
         runner_name="",
         steps=(),
     )
-    decision = ci_plan.evaluate_gate(needs, jobs)
+    decision = ci_plan.evaluate_gate(needs, jobs, product_builds=True)
     assert decision.passed is False
     assert any(f"{matrix_job} ({os_name})" in msg for msg in decision.failures)
+
+
+def _pull_request_needs() -> dict[str, ci_plan.JobConclusion]:
+    needs = _all_green_needs()
+    for job in ("test", "kernal-api", "desktop-app", "windows-installer"):
+        needs[job] = ci_plan.JobConclusion.SKIPPED
+    return needs
+
+
+@pytest.mark.parametrize(
+    ("event_name", "ref", "expected"),
+    [
+        ("pull_request", "refs/pull/42/merge", False),
+        ("merge_group", "refs/heads/gh-readonly-queue/dev/pr-42", False),
+        ("push", "refs/heads/dev", False),
+        ("push", "refs/tags/v1.2.3", True),
+        ("schedule", "refs/heads/dev", True),
+        ("workflow_dispatch", "refs/heads/dev", True),
+    ],
+)
+def test_product_builds_run_only_nightly_on_demand_or_for_a_tag(
+    event_name: str, ref: str, expected: bool
+) -> None:
+    assert ci_plan.builds_product(event_name, ref) is expected
+
+
+def test_gate_accepts_skipped_builds_only_where_they_are_expected() -> None:
+    needs = _pull_request_needs()
+    assert ci_plan.evaluate_gate(needs, (), product_builds=False).passed is True
+    assert ci_plan.evaluate_gate(needs, (), product_builds=True).passed is False
+
+
+@pytest.mark.parametrize("job", ["plan", "fmt", "clippy"])
+def test_gate_still_requires_lint_on_a_pull_request(job: str) -> None:
+    needs = _pull_request_needs()
+    needs[job] = ci_plan.JobConclusion.SKIPPED
+    assert ci_plan.evaluate_gate(needs, (), product_builds=False).passed is False
+
+
+def test_gate_fails_when_a_build_job_runs_on_a_pull_request() -> None:
+    needs = _pull_request_needs()
+    needs["test"] = ci_plan.JobConclusion.FAILURE
+    assert ci_plan.evaluate_gate(needs, (), product_builds=False).passed is False
 
 
 def test_gate_fails_on_missing_leg_or_failed_base_job() -> None:
     needs = _all_green_needs()
     needs["clippy"] = ci_plan.JobConclusion.FAILURE
-    decision = ci_plan.evaluate_gate(needs, _all_green_api_jobs()[:-1])
+    decision = ci_plan.evaluate_gate(needs, _all_green_api_jobs()[:-1], product_builds=True)
     assert decision.passed is False
     assert any("clippy" in msg for msg in decision.failures)
     assert any("desktop-app (macos-latest)" in msg for msg in decision.failures)
@@ -301,6 +344,7 @@ def test_cli_plan_and_verify_gate_roundtrip(
             for job_id, conclusion in _all_green_needs().items()
         }
     )
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     rc_gate = ci_plan.main(
         ["verify-gate", "--jobs-json", str(jobs_file), "--needs-json", needs_json]
     )

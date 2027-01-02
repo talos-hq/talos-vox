@@ -50,15 +50,17 @@ cargo run -- -vv
 
 ### Local pre-push smoke
 
-Run this before pushing a branch. It mirrors the parallel jobs that feed the
-`ci-success` aggregator and catches the common failures locally:
+Run this before pushing a branch:
 
 ```bash
-cargo fmt && cargo clippy --all-targets --no-deps -- -D warnings && cargo test
+./lint && soldr cargo test
 ```
 
-If any step fails, fix it before pushing. CI runs the same checks and will
-block the merge otherwise.
+`./lint` runs Clippy and the lint libraries in `dylints/` in one compiler for
+each of Linux, Windows and macOS, all from your machine. CI runs the same lint
+and blocks the merge if it fails. Pull requests do not run the tests or build
+the product: those jobs run nightly, on demand and for a release tag, so run
+the tests yourself.
 
 ## Branching
 
@@ -73,8 +75,9 @@ Voxtype uses a three-branch flow:
 
 Branch protection requires:
 
-- `dev`: the `ci-success` aggregator check (which depends on the parallel
-  `fmt`, `clippy`, and `test` jobs).
+- `dev`: the `ci-success` aggregator check. On a pull request it depends on
+  the `fmt` and `clippy` jobs; nightly and for a release tag it also depends on
+  the build and test jobs.
 - `main`: `ci-success`, `linux-ci-success`, and `macos-ci-success`.
 
 Open PRs against `dev`. Draft PRs are encouraged while CI is red; mark Ready

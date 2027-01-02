@@ -1,0 +1,20 @@
+[package]
+name = "ban_raw_env_flag"
+version = "0.1.0"
+description = "Ban hand-rolled environment boolean parsing outside src/env.rs (ENV-05)"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "=6.8.0"
+
+[dev-dependencies]
+dylint_testing = "=6.8.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

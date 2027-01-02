@@ -1,5 +1,7 @@
 //! `voxtype history` and the per-OS database location, end to end.
 
+#![cfg(target_os = "linux")]
+
 use std::path::Path;
 use std::process::Command;
 
@@ -15,7 +17,6 @@ fn voxtype(home: &Path, config: &Path) -> Command {
     cmd
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn history_list_last_and_clear() {
     let home = tempfile::tempdir().unwrap();
