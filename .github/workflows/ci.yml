@@ -85,6 +85,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.plan.outputs.runs-on || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The policy check compares against the base commit.
+          fetch-depth: 0
+          filter: blob:none
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
